@@ -15,6 +15,7 @@ import {
 import {
   enemyVariant, enemyDrawScale, enemyMaxHp, EnemyVariant, isEliteId,
 } from './enemy.js';
+import { nightSky } from './night.js';
 import { Assets } from './assets.js';
 
 // SFML positive outline expands OUTWARD from the fill.
@@ -561,25 +562,9 @@ function drawInterior(ctx, g) {
 }
 
 // ── Night overlay (non-shader composite path) ────────────────────────────
-function lerpC(a, b, t) {
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t,
-    a[2] + (b[2] - a[2]) * t];
-}
-
-// nightSky(dark, dawn, dusk) → {top, bot}; refined against
-// game_world_night.cpp nightSky() once its spec lands.
-export function nightSky(nightT, dawn, dusk) {
-  // night edge → midnight
-  let top = lerpC([6, 9, 34], [3, 5, 22], nightT);
-  let bot = lerpC([15, 19, 58], [9, 11, 40], nightT);
-  if (dawn > 0) top = lerpC(top, [152, 80, 48], dawn);
-  if (dusk > 0) top = lerpC(top, [46, 54, 136], dusk);
-  return { top, bot };
-}
-
 export function drawNight(ctx, g) {
   if (g.darkness <= 0) return;
-  const sky = nightSky(g.nightT, g.dawnTint || 0, g.duskTint || 0);
+  const sky = nightSky(g.timeOfDay, g.darkness);
   const aTop = g.darkness * MC_NIGHT_ALPHA / 255;
   const aBot = g.darkness * MC_NIGHT_ALPHA * 0.92 / 255;
   const grad = ctx.createLinearGradient(0, 0, 0, 800);
