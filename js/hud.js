@@ -1,0 +1,311 @@
+// ── HUD / overlays — port of ui_hud.cpp, numbers from render-spec.md ─────
+// Everything is drawn in the 800×800 logical view with textBaseline='top'
+// so y values are ink-top, matching the SFML bounds used in the C++.
+
+import {
+  STAT_DISPLAY_SCALE, STAT_DISPLAY_MAX, WIN_DAYS, HOTBAR_SLOTS,
+} from './config.js';
+import { ITEM_DEFS, itemDef } from './items.js';
+import { isHordeNight } from './enemy.js';
+import { Assets } from './assets.js';
+
+const FONT = (px) => `${px}px ApocSans`;
+
+function itemIconDraw(ctx, type, x, y, box, alpha) {
+  const icon = Assets.itemIcons[type];
+  ctx.globalAlpha = alpha;
+  if (icon) {
+    const sc = Math.min(box / icon.width, box / icon.height);
+    const w = icon.width * sc, h = icon.height * sc;
+    ctx.drawImage(icon, x + (box - w) / 2, y + (box - h) / 2, w, h);
+  } else {
+    const c = itemDef(type).color;
+    ctx.fillStyle = `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+    ctx.fillRect(x, y, box, box);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── Three stat bars + bleeding + day row ─────────────────────────────────
+export function drawHud(ctx, g) {
+  if (!Assets.fontOk) return;
+  const a = g.hudAlpha / 255;
+  const s = g.survival;
+  ctx.textBaseline = 'top';
+
+  const labels = g.lang === 0
+    ? ['生命值', '饥饿值', '口渴值'] : ['HP', 'Hunger', 'Thirst'];
+  const colors = [[200, 40, 40], [160, 110, 50], [50, 120, 220]];
+  const vals = [s.health, s.hunger.level, s.thirst.level];
+
+  for (let i = 0; i < 3; i++) {
+    const by = 14 + i * 22;
+    const frac = Math.min(Math.max(vals[i] / MC_MAX, 0), 1);
+    ctx.globalAlpha = a;
+    ctx.font = FONT(15);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(labels[i], 16, by - 3);
+    ctx.fillStyle = 'rgb(30,30,30)';
+    ctx.fillRect(80, by, 160, 14);
+    let [r, gg, b] = colors[i];
+    if (frac < 0.25) {
+      r = Math.min(255, r * 1.6);
+      gg = Math.min(255, gg * 1.3);
+      b = Math.min(255, b * 1.6);
+    }
+    ctx.fillStyle = `rgb(${r | 0},${gg | 0},${b | 0})`;
+    ctx.fillRect(80, by, 160 * frac, 14);
+    ctx.fillStyle = 'rgb(210,210,210)';
+    ctx.fillText(String(Math.round(vals[i] * STAT_DISPLAY_SCALE)), 246, by - 3);
+  }
+  ctx.globalAlpha = 1;
+
+  // bleeding marker
+  if (s.bleedStacks > 0) {
+    ctx.globalAlpha = a;
+    ctx.font = FONT(13);
+    ctx.fillStyle = 'rgb(224,74,66)';
+    const t = g.lang === 0 ? `流血 ×${s.bleedStacks}` : `Bleeding ×${s.bleedStacks}`;
+    ctx.fillText(t, 282, 12);
+    ctx.globalAlpha = 1;
+  }
+
+  // hairline + day row
+  ctx.globalAlpha = a;
+  ctx.fillStyle = 'rgba(240,200,80,0.376)';
+  ctx.fillRect(16, 76, 224, 1);
+  const horde = isHordeNight(g.days + 1);
+  let dayText;
+  if (g.days < WIN_DAYS) {
+    dayText = g.lang === 0
+      ? `第 ${g.days} / ${WIN_DAYS} 天` : `Day ${g.days} / ${WIN_DAYS}`;
+    if (horde) dayText += g.lang === 0 ? ' · 今晚兽潮' : ' · HORDE';
+  } else {
+    dayText = g.lang === 0 ? `第 ${g.days} 天` : `Day ${g.days}`;
+  }
+  ctx.font = FONT(16);
+  ctx.fillStyle = horde ? 'rgb(246,120,70)' : 'rgb(240,200,80)';
+  ctx.fillText(dayText, 16, 80);
+
+  // 24h clock, minutes snapped to 5, right-aligned to x=240
+  const totalMin = Math.floor(g.timeOfDay * 1440);
+  const hh = Math.floor(totalMin / 60) % 24;
+  const mm = Math.floor((totalMin % 60) / 5) * 5;
+  const clock = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  ctx.font = FONT(13);
+  ctx.fillStyle = 'rgb(118,150,220)';
+  ctx.textAlign = 'right';
+  ctx.fillText(clock, 240, 80 + 1);
+  ctx.textAlign = 'left';
+  ctx.globalAlpha = 1;
+}
+
+const MC_MAX = 20; // internal 0..20 → display 0..100 (×5)
+
+// ── Airdrop compass chip (top-right) ────────────────────────────────────
+export function drawAirdropChip(ctx, g) {
+  if (!Assets.fontOk || !g.airdrop) return;
+  const a = g.hudAlpha / 255;
+  const b = g.airdrop;
+  ctx.textBaseline = 'top';
+  ctx.font = FONT(15);
+  const text = b.label;
+  const textW = ctx.measureText(text).width;
+  const boxW = 8 + 22 + 6 + textW + 8;
+  const boxX = 784 - boxW;
+  ctx.globalAlpha = a;
+  ctx.fillStyle = 'rgba(0,0,0,0.588)';
+  ctx.fillRect(boxX, 14, boxW, 26);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = b.guards > 0 ? 'rgba(235,70,70,0.51)' : 'rgba(255,170,60,0.51)';
+  ctx.strokeRect(boxX + 0.5, 14.5, boxW - 1, 25);
+  // arrow triangle rotated by bearing (deg clockwise from north)
+  ctx.save();
+  ctx.translate(boxX + 8 + 11, 14 + 13);
+  ctx.rotate(b.deg * Math.PI / 180);
+  ctx.fillStyle = 'rgb(255,170,60)';
+  ctx.beginPath();
+  ctx.moveTo(0, -7);
+  ctx.lineTo(-5.5, 5);
+  ctx.lineTo(5.5, 5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = 'rgb(255,214,150)';
+  ctx.fillText(text, boxX + 8 + 22 + 6, 14 + 5);
+  ctx.globalAlpha = 1;
+}
+
+// ── Hotbar ───────────────────────────────────────────────────────────────
+export function drawHotbar(ctx, g) {
+  if (!Assets.fontOk) return;
+  const a = g.hudAlpha / 255;
+  const inv = g.inv;
+  const y0 = 740;
+  ctx.textBaseline = 'top';
+
+  for (let i = 0; i < HOTBAR_SLOTS; i++) {
+    const x = 186 + i * 48;
+    const st = inv.slots[i];
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(24,24,30,215)';
+    ctx.fillRect(x, y0, 44, 44);
+    if (i === inv.selected) {
+      ctx.strokeStyle = 'rgb(240,200,80)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x + 1.5, y0 + 1.5, 41, 41);
+    } else {
+      ctx.strokeStyle = 'rgb(95,95,105)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(x + 0.75, y0 + 0.75, 42.5, 42.5);
+    }
+    if (st.count > 0) {
+      itemIconDraw(ctx, st.type, x + 6, y0 + 6, 32, a);
+      const def = itemDef(st.type);
+      if (def.cat === 2 /* Weapon */ || def.dur > 0) {
+        const frac = Math.min(Math.max(st.durability / Math.max(1, def.dur), 0), 1);
+        ctx.fillStyle = 'rgba(0,0,0,160)';
+        ctx.globalAlpha = a;
+        ctx.fillRect(x + 8, y0 + 34, 28, 4);
+        ctx.fillStyle = frac > 0.5 ? 'rgb(110,200,110)'
+          : frac > 0.25 ? 'rgb(240,200,80)' : 'rgb(224,64,56)';
+        ctx.fillRect(x + 8, y0 + 34, 28 * frac, 4);
+      }
+      if (st.count > 1) {
+        ctx.globalAlpha = a;
+        ctx.font = FONT(13);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'right';
+        ctx.fillText(String(st.count), x + 40, y0 + 28);
+        ctx.textAlign = 'left';
+      }
+    }
+    ctx.globalAlpha = a;
+    ctx.font = FONT(11);
+    ctx.fillStyle = i === inv.selected ? 'rgb(240,200,80)' : 'rgb(130,130,140)';
+    ctx.fillText(String(i + 1), x + 3, y0 + 2);
+  }
+  ctx.globalAlpha = 1;
+
+  // selected item name above the bar
+  const st = inv.slots[inv.selected];
+  if (st.count > 0) {
+    ctx.globalAlpha = a;
+    ctx.font = FONT(16);
+    ctx.fillStyle = 'rgba(240,200,80,235)';
+    ctx.textAlign = 'center';
+    ctx.fillText(itemDef(st.type)[g.lang === 0 ? 'zh' : 'en'], 400, 714);
+    ctx.textAlign = 'left';
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ── Toast ────────────────────────────────────────────────────────────────
+export function drawToast(ctx, g) {
+  if (!Assets.fontOk || !g.toast || g.toast.timer <= 0) return;
+  const fade = Math.min(Math.max(g.toast.timer / 0.4, 0), 1);
+  ctx.textBaseline = 'top';
+  ctx.font = FONT(18);
+  const textW = ctx.measureText(g.toast.text).width;
+  const x = (800 - textW) / 2 - 10;
+  ctx.fillStyle = `rgba(0,0,0,${0.588 * fade})`;
+  ctx.fillRect(x, 673, textW + 20, 28);
+  ctx.fillStyle = `rgba(235,235,235,${fade})`;
+  ctx.textAlign = 'center';
+  ctx.fillText(g.toast.text, 400, 678);
+  ctx.textAlign = 'left';
+}
+
+// ── District banner ──────────────────────────────────────────────────────
+export function drawDistrictBanner(ctx, g) {
+  if (!Assets.fontOk || !g.banner || g.banner.alpha <= 1) return;
+  const a = Math.min(Math.max(g.banner.alpha, 0), 255) / 255;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  ctx.globalAlpha = a;
+  ctx.font = FONT(30);
+  ctx.fillStyle = 'rgba(240,200,80,1)';
+  ctx.fillText(g.banner.name, 400, 150);
+  ctx.font = FONT(14);
+  ctx.fillStyle = 'rgba(200,200,200,1)';
+  ctx.fillText(g.banner.sub, 400, 192);
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'left';
+}
+
+// ── Sleep hint ───────────────────────────────────────────────────────────
+export function drawSleepHint(ctx, g) {
+  if (!Assets.fontOk || !g.sleepHint) return;
+  ctx.textBaseline = 'top';
+  ctx.font = FONT(15);
+  ctx.fillStyle = 'rgba(240,220,140,0.86)';
+  ctx.textAlign = 'center';
+  ctx.fillText(g.sleepHint, 400, g.inBuilding >= 0 ? 500 : 640);
+  ctx.textAlign = 'left';
+}
+
+// ── Overlays ─────────────────────────────────────────────────────────────
+export function drawPauseOverlay(ctx, g) {
+  ctx.fillStyle = 'rgba(0,0,0,0.627)';
+  ctx.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  ctx.font = FONT(44);
+  ctx.fillStyle = 'rgb(240,200,80)';
+  ctx.fillText(g.lang === 0 ? '暂停' : 'PAUSED', 400, 220);
+  const items = g.lang === 0
+    ? ['语言调整', '继续游戏', '保存', '读取', '操作说明', '返回主菜单']
+    : ['Language', 'Continue', 'Save', 'Load', 'Controls', 'Main Menu'];
+  ctx.font = FONT(28);
+  for (let i = 0; i < items.length; i++) {
+    const hover = g.pauseHover === i;
+    ctx.fillStyle = hover ? 'rgb(255,255,0)' : '#ffffff';
+    ctx.fillText(`${hover ? '> ' : '   '}${items[i]}`, 400, 330 + i * 62);
+  }
+  ctx.font = FONT(18);
+  ctx.fillStyle = 'rgb(150,150,150)';
+  ctx.fillText(g.lang === 0 ? 'Esc 返回   鼠标点击选择' : 'Esc: back   click to choose',
+    400, 690);
+  ctx.textAlign = 'left';
+}
+
+export function drawDeathOverlay(ctx, g) {
+  ctx.fillStyle = 'rgba(40,0,0,0.745)';
+  ctx.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  ctx.font = FONT(56);
+  ctx.fillStyle = 'rgb(220,50,40)';
+  ctx.fillText(g.lang === 0 ? '你死了' : 'YOU DIED', 400, 280);
+  if (g.epilogue) {
+    ctx.font = FONT(16);
+    ctx.fillStyle = 'rgb(186,174,158)';
+    ctx.fillText(g.epilogue, 400, 344);
+  }
+  ctx.font = FONT(20);
+  ctx.fillStyle = 'rgb(200,200,200)';
+  ctx.fillText(g.lang === 0 ? '任意键 重生   Esc 返回主菜单'
+    : 'Any key: Respawn   Esc: Main Menu', 400, 400);
+  ctx.textAlign = 'left';
+}
+
+export function drawWinOverlay(ctx, g) {
+  ctx.fillStyle = 'rgba(10,30,20,0.667)';
+  ctx.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  ctx.font = FONT(56);
+  ctx.fillStyle = 'rgb(100,220,100)';
+  ctx.fillText(g.lang === 0 ? '你活了整整50天' : 'You survived fifty days', 400, 280);
+  ctx.font = FONT(20);
+  ctx.fillStyle = 'rgb(220,220,200)';
+  ctx.fillText(g.lang === 0 ? '末日圣所的门，真的存在。你走了进去。'
+    : "The Last Sanctuary's door was real. You walked in.", 400, 400);
+  ctx.fillStyle = 'rgb(200,200,200)';
+  ctx.fillText(g.lang === 0 ? '任意键 新游戏   Esc 返回主菜单'
+    : 'Any key: New Game   Esc: Main Menu', 400, 480);
+  ctx.textAlign = 'left';
+}
