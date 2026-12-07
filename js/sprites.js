@@ -38,10 +38,12 @@ function measureContent(canvas) {
 }
 
 function loadImage(src) {
-  return new Promise((resolve, reject) => {
+  // failure-soft: a missing frame resolves null and is skipped below, so one
+  // 404 degrades the atlas instead of aborting the whole load.
+  return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('failed to load ' + src));
+    img.onerror = () => resolve(null);
     img.src = src;
   });
 }
@@ -60,21 +62,28 @@ export class PlayerSprites {
   }
 
   async load(root = 'assets/sprites/') {
+    const names = [];
     for (let d = 0; d < kDirCount; d++) {
       this.boxes.push([null, null, null]);
       this.canvases.push([null, null, null]);
       this.originY.push([0, 0, 0]);
       for (let f = 0; f < kFrameCount; f++) {
-        const img = await loadImage(
-          `${root}face_${DIR_FILE[d]}_${FRAME_FILE[f]}.png`);
-        const c = document.createElement('canvas');
-        c.width = img.width;
-        c.height = img.height;
-        c.getContext('2d').drawImage(img, 0, 0);
-        this.canvases[d][f] = c;
-        this.boxes[d][f] = measureContent(c);
+        names.push([d, f, `${root}face_${DIR_FILE[d]}_${FRAME_FILE[f]}.png`]);
       }
     }
+    // All 12 frames in parallel: over the network a serial chain is what
+    // makes first paint crawl.
+    const imgs = await Promise.all(names.map((n) => loadImage(n[2])));
+    names.forEach(([d, f], i) => {
+      const img = imgs[i];
+      if (!img || !img.width) return; // null stays null (failure-soft)
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      c.getContext('2d').drawImage(img, 0, 0);
+      this.canvases[d][f] = c;
+      this.boxes[d][f] = measureContent(c);
+    });
 
     let maxW = 0, maxH = 0;
     for (let d = 0; d < kDirCount; d++)

@@ -98,9 +98,11 @@ await send('Page.enable');
 await send('Log.enable');
 await send('Page.navigate', { url: GAME_URL });
 
-// Wait for boot.
-for (let i = 0; i < 60; i++) {
-  try { if (await evalJs('!!(window.__apoc && window.__apoc.g)')) break; } catch {}
+// Wait for boot: module evaluated, loop ticking, assets settled.
+for (let i = 0; i < 100; i++) {
+  try {
+    if (await evalJs('!!(window.__apoc && __apoc.assetsReady && __apoc.frameNo > 5)')) break;
+  } catch {}
   await sleep(200);
 }
 

@@ -1148,7 +1148,24 @@ function drawControls() {
   ctx.textAlign = 'left';
 }
 
+// Loading gate: the loop starts on the first paint (a blank page while57
+// files stream in reads as "broken"), and draw() shows a pulse bar until
+// loadAssets() settles.
+let frameNo = 0;
+let assetsReady = false;
+
+function drawLoading() {
+  ctx.fillStyle = '#14141e';
+  ctx.fillRect(0, 0, 800, 800);
+  const p = (Math.sin(frameNo / 18) + 1) * 0.5;
+  ctx.fillStyle = 'rgb(58,58,72)';
+  ctx.fillRect(250, 397, 300, 7);
+  ctx.fillStyle = 'rgb(220,80,60)';
+  ctx.fillRect(250, 397, 70 + 230 * p, 7);
+}
+
 function draw() {
+  if (!assetsReady) { drawLoading(); return; }
   if (g.state === 'menu') { drawMenu(); return; }
   if (g.state === 'intro') { drawIntro(); return; }
 
@@ -1300,6 +1317,7 @@ let lastT = performance.now();
 let lastDt = 1 / 60;
 
 function frame(now) {
+  frameNo++;
   const dt = Math.min((now - lastT) / 1000, 1 / 30);
   lastT = now;
   lastDt = dt;
@@ -1334,6 +1352,7 @@ const params = new URLSearchParams(typeof location !== 'undefined'
   ? location.search : '');
 
 loadAssets().then(() => {
+  assetsReady = true;
   if (params.has('autostart')) {
     startRun();
     if (params.has('tod')) {
@@ -1367,13 +1386,17 @@ loadAssets().then(() => {
     }
     if (params.get('horde') === '1') { g.hordePending = true; updateGame(1 / 60); }
   }
-  requestAnimationFrame((t) => { lastT = t; requestAnimationFrame(frame); });
 });
+
+// Start the loop immediately — assets stream in behind the loading bar.
+requestAnimationFrame((t) => { lastT = t; requestAnimationFrame(frame); });
 
 // Headless introspection: ?autostart runs are asserted through this handle.
 if (typeof window !== 'undefined') {
   window.__apoc = {
     get g() { return g; },
+    get frameNo() { return frameNo; },
+    get assetsReady() { return assetsReady; },
     startRun,
     updateGame,
     keys,
