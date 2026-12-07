@@ -129,9 +129,9 @@ function faceVec(d) {
 }
 
 function districtAtPx(x, y) {
-  const r = Math.min(Math.max(Math.floor(y / ROOM_PX), 0), ROOMS_N - 1) / 5;
-  const c = Math.min(Math.max(Math.floor(x / ROOM_PX), 0), ROOMS_N - 1) / 5;
-  return district(r, c).tag;
+  const rr = Math.min(Math.max(Math.floor(y / ROOM_PX), 0), ROOMS_N - 1);
+  const rc = Math.min(Math.max(Math.floor(x / ROOM_PX), 0), ROOMS_N - 1);
+  return district(Math.floor(rr / 5), Math.floor(rc / 5)).tag;
 }
 
 export function makeEnemy() {

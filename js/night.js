@@ -9,6 +9,7 @@ import {
 } from './config.js';
 import { districtAtRoom, DistrictTag } from './district.js';
 import { BK } from './items.js';
+import { addExhaustion } from './survival.js';
 
 const BASE = 1 - MC_NIGHT_DEPTH;          // 0.86
 const DUSK_BEGIN = MC_NIGHT_START_T - MC_RAMP_T; // 20:30
@@ -97,10 +98,10 @@ export function restPlan(g) {
 
 export function restApply(g, plan) {
   const s = g.survival;
-  s.hunger.level = Math.min(MC_FOOD_MAX,
-    s.hunger.level + plan.hours * MC_SLEEP_EXHAUST_PER_HOUR);
-  s.thirst.level = Math.min(MC_FOOD_MAX,
-    s.thirst.level + plan.hours * MC_SLEEP_EXHAUST_PER_HOUR);
+  // Sleep costs exhaustion (MC model), not a direct level bonus: one big
+  // addExhaustion equals C++'s per-hour loop (the 4.0 tick is additive).
+  addExhaustion(s.hunger, plan.hours * MC_SLEEP_EXHAUST_PER_HOUR);
+  addExhaustion(s.thirst, plan.hours * MC_SLEEP_EXHAUST_PER_HOUR);
   s.health = Math.min(MC_HP_MAX, s.health + plan.hours * MC_SLEEP_HEAL_PER_HOUR);
 }
 

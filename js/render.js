@@ -66,7 +66,7 @@ function drawWorld(ctx, g) {
       const sy = (rY - camRY) * ROOM_PX + 400;
 
       // Floor
-      ctx.fillStyle = roomFloorColor(rY, rX);
+      ctx.fillStyle = css(roomFloorColor(rY, rX));
       ctx.fillRect(sx, sy, ROOM_PX, ROOM_PX);
 
       // Walls, constant grey, no outline
@@ -551,7 +551,7 @@ function drawInterior(ctx, g) {
   ctx.fillStyle = css(floor);
   ctx.fillRect(0, 0, 800, 800);
   // floor boards
-  ctx.fillStyle = 'rgba(0,0,0,26)';
+  ctx.fillStyle = 'rgba(0,0,0,0.26)';
   for (let y = 40; y < 800; y += 64) ctx.fillRect(0, y, 800, 2);
   // exit mat
   ctx.fillStyle = 'rgb(150,120,70)';

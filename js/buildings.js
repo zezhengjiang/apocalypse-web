@@ -147,7 +147,7 @@ export function enterBuilding(g, idx, halfW, drawH) {
   g.camera.cx = g.camera.tx = 400;
   g.camera.cy = g.camera.ty = 400;
   g.camera.shakeTime = g.camera.shakeDur = g.camera.shakeMag = 0;
-  g.camera.shakeOffX = g.camera.shakeOffY = 0;
+  g.camera.offX = g.camera.offY = 0;
 
   g.chestIdx = -1;
   g.pickupIdx = -1;
@@ -169,7 +169,7 @@ export function exitBuilding(g) {
   g.camera.cx = g.camera.tx;
   g.camera.cy = g.camera.ty;
   g.camera.shakeTime = g.camera.shakeDur = g.camera.shakeMag = 0;
-  g.camera.shakeOffX = g.camera.shakeOffY = 0;
+  g.camera.offX = g.camera.offY = 0;
   g.chestIdx = -1;
   g.pickupIdx = -1;
 
