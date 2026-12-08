@@ -377,8 +377,15 @@ for (const on of [false, true]) {
     g.attackCd = 0; g.attackNow = true;
     return true; })()`);
   if (!armed) { console.log('  skip screen shake (no live enemy)'); break; }
-  await sleep(120);
-  const mag = await evalJs('__apoc.g.camera.shakeMag');
+  // Poll instead of sampling once: hit-stop freezes the update loop, so a
+  // single read 120 ms in can land before the shake starts (or after it
+  // decayed) and report a false zero.
+  let mag = 0;
+  for (let i = 0; i < 15; i++) {
+    mag = await evalJs('__apoc.g.camera.shakeMag');
+    if (on ? mag > 0 : (mag > 0 || i >= 9)) break;
+    await sleep(40);
+  }
   check(on ? 'shake on → the camera shakes' : 'shake off → the camera stays still',
     on ? mag > 0 : mag === 0, `shakeMag=${mag}`);
   await evalJs(`(() => { const g = __apoc.g;
@@ -397,6 +404,18 @@ await sleep(500);
 const endState = await evalJs('__apoc.g.state');
 check('the run ends on day 30', endState === 'won', `state=${endState}`);
 await evalJs('__apoc.g.state = "game"; 1');
+
+console.log('— settings entry from the main menu —');
+await evalJs('__apoc.g.state = "menu"; __apoc.g.settingsOpen = false;'
+  + ' __apoc.g.menuHover = -1; 1');
+for (let i = 0; i < 3; i++) await press('ArrowDown', 'ArrowDown');
+check('main menu has 3 rows', await evalJs('__apoc.g.menuHover') === 2);
+await press('Enter', '\r');
+check('main menu → Settings opens', await evalJs('__apoc.g.settingsOpen') === true);
+await press('Escape', 'Escape');
+check('Esc returns to the main menu',
+  (await evalJs('__apoc.g.settingsOpen')) === false
+    && (await evalJs('__apoc.g.state')) === 'menu');
 
 console.log('— console errors —');
 check('no console errors',
