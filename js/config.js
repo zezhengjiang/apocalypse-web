@@ -99,7 +99,10 @@ export const DANGER_GRACE_DAYS = 2;
 export const DANGER_MAX = 1.4;
 
 // ── Victory ──
-export const WIN_DAYS = 50;
+// 30 days, down from the C++ game's 50: the web slice is meant to be
+// finishable in one sitting, and every WIN_DAYS reader (horde cadence,
+// airdrop sweep, HUD "/ 30", win copy) reads this one constant.
+export const WIN_DAYS = 30;
 
 // ── Lantern ──
 export const LANTERN_RADIUS_DAY = 0.45;

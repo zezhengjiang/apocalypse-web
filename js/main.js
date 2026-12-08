@@ -9,6 +9,7 @@ import {
   BANNER_SHOW, BANNER_FADE, MC_DAY_START_T, MC_NIGHT_START_T, MC_DAY_CYCLE_SEC,
   MC_DUSK_WARN_T, MC_DUSK_WARN_END_T, MC_SPRINT_FACTOR, MC_SPRINT_FOOD_MIN,
   MC_SLEEP_FOOD_MIN, MC_FOOD_MAX, MC_HP_MAX, WIN_DAYS, HOTBAR_SLOTS,
+  STACK_MAX,
   ITEM_BOX, ITEM_PICKUP_TOL, ATTACK_RANGE, PLAYER_ATTACK_CD, PLAYER_ATTACK_DMG,
   PLAYER_ATTACK_FLASH, PLAYER_HURT_FLASH, ENEMY_HIT_FLASH,
   HIT_STOP_HIT, HIT_STOP_KILL, SHAKE_HURT_MAG, SHAKE_HURT_TIME,
@@ -28,12 +29,16 @@ import { isWallAt, makeCamera, updateCameraTarget } from './world.js';
 import { district, DistrictTag } from './district.js';
 import {
   ItemType, ItemCategory, itemDef, itemPlaceable, itemThrowable, invAdd,
-  consumeDurability, useSelected, torchHeld, burnGate, firePatchCircle,
-  boxTouchesCircle, makeInventory, groundPickupIndex, pickupOverlap,
-  generateChests, generateBuildings, syncAirdropChest, airdropPos,
-  airdropBearing, airdropLabel, chestEmpty, blockedByWorldEntities,
-  blockedByBuildings,
+  consumeDurability, useSelected, useSlotAt, torchHeld, burnGate,
+  firePatchCircle, boxTouchesCircle, makeInventory, groundPickupIndex,
+  pickupOverlap, generateChests, generateBuildings, syncAirdropChest,
+  airdropPos, airdropBearing, airdropLabel, chestEmpty, invMoveIn,
+  blockedByWorldEntities, blockedByBuildings, itemDescription,
+  ItemCategoryName,
 } from './items.js';
+import {
+  loadSettings, saveSettings, setSetting, Settings, ChestMode,
+} from './settings.js';
 import {
   makeSurvival, updateSurvival, addExhaustion, addBleed, applySafeHeal,
   canSprint, survivalDead,
@@ -65,6 +70,12 @@ function makeG() {
     introPage: 0,
     controls: false,         // pause → 操作说明 overlay
     invOpen: false,
+    settingsOpen: false,     // main menu / pause → settings overlay
+    settingsHover: -1,
+    settingsRow: 0,          // keyboard cursor inside the settings overlay
+    invHover: -1,            // backpack slot under the mouse
+    mouseX: 400, mouseY: 400, // logical 800×800 pointer position
+    chestPanel: null,        // { held: ItemStack|null } while a chest is open
 
     player: {
       x: 0, y: 0, dir: Dir.Down, frame: Frame.Idle, moving: false,
@@ -119,6 +130,7 @@ function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 function clampRoom(v) { return clamp(Math.floor(v / ROOM_PX), 0, ROOMS_N - 1); }
 
 function addShake(mag, sec) {
+  if (!Settings.shake) return; // settings → 屏幕震动
   if (mag <= 0 || sec <= 0) return;
   const cam = g.camera;
   if (mag * sec >= cam.shakeMag * cam.shakeTime) {
@@ -274,6 +286,7 @@ function updateHorde() {
 
 // ── Input (no diagonal: one axis at a time) ───────────────────────────────
 function updateInput() {
+  if (g.chestPanel || g.invOpen) return { dirR: 0, dirC: 0 }; // hands are busy
   let dirR = 0, dirC = 0;
   if (keys.has('KeyW') || keys.has('ArrowUp')) dirR = -1;
   if (keys.has('KeyS') || keys.has('ArrowDown')) dirR += 1;
@@ -578,8 +591,12 @@ function updatePickup() {
   g.pickupIdx = groundPickupIndex(g.groundItems, g.player.x, g.player.y,
     halfW, drawH);
 
+  // Walk-over pickup (settings → 自动拾取): standing on loot grabs it with
+  // no key at all. Hold-E still works with the option off — the option only
+  // ADDS a path, it never removes the original verb.
+  const auto = Settings.autoPickup && g.pickupIdx >= 0;
   const useHeld = keys.has('KeyE');
-  if (!useHeld) {
+  if (!useHeld && !auto) {
     g.pickupTimer = 0;
   } else if (g.pickupTimer > 0) {
     g.pickupTimer--;
@@ -836,6 +853,9 @@ function throwRattle() {
 }
 
 // One-key chest looting (the slice's stand-in for the C++ transfer modal).
+// settings → 开箱方式 decides WHICH of the two looting verbs E performs:
+//   'auto'  — everything that fits comes out in one press (the default);
+//   'panel' — the MC-style transfer panel opens instead (逐件搬运).
 function openChest() {
   const list = activeChests(g);
   const c = list[g.chestIdx];
@@ -845,6 +865,12 @@ function openChest() {
     audio.play(Sfx.fail, 1);
     return;
   }
+  if (Settings.chestMode === ChestMode.Panel) {
+    g.chestPanel = { held: null };
+    g.invOpen = false;
+    audio.play(Sfx.confirm, 1);
+    return;
+  }
   let taken = 0;
   for (const slot of c.slots) {
     while (slot.count > 0) {
@@ -852,7 +878,7 @@ function openChest() {
       slot.count--;
       taken++;
     }
-    if (slot.count === 0) slot.durability = 0;
+    if (slot.count === 0) { slot.type = ItemType.Bread; slot.durability = 0; }
   }
   if (taken > 0) {
     audio.play(Sfx.pickup, 1);
@@ -863,7 +889,94 @@ function openChest() {
   }
 }
 
+// ── Chest transfer panel (settings → 开箱方式 = panel) ────────────────────
+// Same rule as the C++ containerSlotClick: ONE stack lives on the cursor
+// (`held`), click to pick up / merge / swap, and the panel only closes on
+// Esc / E — never mid-gesture.
+function placeIntoSlot(slot, held) {
+  if (!held || held.count <= 0) return null;
+  const d = itemDef(held.type);
+  const mergeable = d.cat !== ItemCategory.Weapon && slot.count > 0 &&
+    slot.type === held.type && slot.count < STACK_MAX;
+  if (mergeable) {
+    const move = Math.min(STACK_MAX - slot.count, held.count);
+    slot.count += move;
+    held.count -= move;
+    if (held.count <= 0) { held.count = 0; held.durability = 0; return null; }
+    return held;
+  }
+  if (slot.count === 0) {
+    slot.type = held.type;
+    slot.count = held.count;
+    slot.durability = held.durability;
+    return null;
+  }
+  const swapped = { type: slot.type, count: slot.count, durability: slot.durability };
+  slot.type = held.type;
+  slot.count = held.count;
+  slot.durability = held.durability;
+  return swapped;
+}
+
+function closeChestPanel() {
+  const held = g.chestPanel && g.chestPanel.held;
+  if (held && held.count > 0) {
+    // Whatever is still on the cursor goes back into the bag, or on the
+    // floor when the bag is full — it can never be lost.
+    if (!invMoveIn(g.inv, held)) {
+      const sp = Assets.sprites;
+      g.groundItems.push({
+        type: held.type,
+        x: g.player.x - ITEM_BOX * 0.5,
+        y: g.player.y + (sp ? sp.drawHeight : 72) * 0.5 - ITEM_BOX * 0.5,
+        durability: held.durability,
+      });
+      toast(g.lang === 0 ? '背包已满，物品掉在地上' : 'Bag full — dropped on the floor', 1.6);
+    }
+  }
+  g.chestPanel = null;
+  audio.play(Sfx.menumove, 1);
+}
+
+// The two grids, in panel-local cells: 9 × 4 per half, 40 px pitch.
+const CP_CELL = 40, CP_COLS = 9, CP_ROWS = 4;
+const CP_X0 = 220, CP_CHEST_Y = 128, CP_BAG_Y = 348;
+
+function chestPanelCell(x, y) {
+  for (const [half, y0] of [['chest', CP_CHEST_Y], ['bag', CP_BAG_Y]]) {
+    const col = Math.floor((x - CP_X0) / CP_CELL);
+    const row = Math.floor((y - y0) / CP_CELL);
+    if (col < 0 || col >= CP_COLS || row < 0 || row >= CP_ROWS) continue;
+    if (x - CP_X0 - col * CP_CELL >= CP_CELL) continue;
+    if (y - y0 - row * CP_CELL >= CP_CELL) continue;
+    return { half, idx: row * CP_COLS + col };
+  }
+  return null;
+}
+
+function onChestPanelClick(x, y) {
+  const panel = g.chestPanel;
+  const list = activeChests(g);
+  const ch = list[g.chestIdx];
+  if (!panel || !ch) return;
+  const cell = chestPanelCell(x, y);
+  if (!cell) return;
+  const slot = cell.half === 'chest' ? ch.slots[cell.idx]
+    : g.inv.slots[cell.idx];
+  if (panel.held) {
+    panel.held = placeIntoSlot(slot, panel.held) || panel.held;
+    if (panel.held && panel.held.count <= 0) panel.held = null;
+  } else if (slot.count > 0) {
+    panel.held = { type: slot.type, count: slot.count, durability: slot.durability };
+    slot.count = 0;
+    slot.type = ItemType.Bread;
+    slot.durability = 0;
+  } else return;
+  audio.play(Sfx.menumove, 1);
+}
+
 function onEKey() {
+  if (g.chestPanel) { closeChestPanel(); return; }
   const sp = Assets.sprites;
   const halfW = sp ? sp.halfWidth : 30;
   const drawH = sp ? sp.drawHeight : 72;
@@ -985,6 +1098,36 @@ function updateHudAlpha(dt) {
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 
+// ── Backing store sized to the DISPLAYED size ─────────────────────────────
+// A fixed 800×800 backing store stretched over a larger box is what made
+// text and sprites soft. The canvas now renders at (fitted CSS size × DPR)
+// and the whole view is drawn through one scale, so a logical pixel is
+// always a device pixel — crisp on HiDPI and on a 1440p desktop alike.
+const VIEW = 800;
+let canvasScale = 1;
+
+function fitCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const fit = Math.max(0.4, Math.min(3,
+    window.innerWidth / VIEW, window.innerHeight / VIEW));
+  const css = Math.max(1, Math.round(VIEW * fit));
+  const backing = Math.max(1, Math.round(css * dpr));
+  if (canvas.width !== backing || canvas.height !== backing) {
+    canvas.width = backing;
+    canvas.height = backing;
+  }
+  canvas.style.width = `${css}px`;
+  canvas.style.height = `${css}px`;
+  canvasScale = backing / VIEW;
+}
+
+function applyViewTransform() {
+  ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0);
+}
+
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
 function drawGame() {
   updateHudState();
   drawWorldPass(ctx, g);
@@ -994,7 +1137,8 @@ function drawGame() {
   drawSleepHint(ctx, g);
   drawToast(ctx, g);
   drawDistrictBanner(ctx, g);
-  if (g.invOpen) drawInventoryPanel(ctx, g);
+  if (g.chestPanel) drawChestPanel(ctx, g);
+  else if (g.invOpen) drawInventoryPanel(ctx, g);
 }
 
 function bannerAlpha() {
@@ -1006,52 +1150,448 @@ function bannerAlpha() {
   return 255 * fadeIn * fadeOut;
 }
 
-function drawInventoryPanel(c, g2) {
-  const a = 1;
-  c.fillStyle = 'rgba(0,0,0,0.7)';
-  c.fillRect(0, 0, 800, 800);
-  if (!Assets.fontOk) return;
-  c.textBaseline = 'top';
-  c.textAlign = 'center';
-  c.font = '24px ApocSans';
-  c.fillStyle = 'rgb(240,200,80)';
-  c.fillText(g2.lang === 0 ? '背包（点击槽位与选中栏交换）'
-    : 'Backpack (click a slot to swap)', 400, 150);
-  c.font = '14px ApocSans';
-  c.fillStyle = 'rgb(170,170,180)';
-  c.fillText(g2.lang === 0 ? 'B 或 Esc 关闭' : 'B or Esc to close', 400, 186);
-  c.textAlign = 'left';
+// ── Backpack: 36 slots, hover tooltip, click to use / equip ────────────────
+// Row 0 is the hotbar (1-9), rows 1-3 the bag. Clicking a hotbar cell
+// selects it; clicking a bag cell USES a consumable or EQUIPS anything else
+// into the selected hotbar slot — so the panel is operable without the
+// number keys, which is what "a complete backpack" has to mean.
+const BP_CELL = 48, BP_X0 = 186, BP_Y0 = 196;
 
-  for (let i = 0; i < g2.inv.slots.length; i++) {
-    const col = i % 9, row = Math.floor(i / 9);
-    const x = 186 + col * 48, y = 230 + row * 48;
-    const st = g2.inv.slots[i];
-    c.fillStyle = 'rgba(24,24,30,225)';
-    c.fillRect(x, y, 44, 44);
-    c.strokeStyle = i === g2.inv.selected ? 'rgb(240,200,80)'
-      : (col < 9 && row === 0 ? 'rgb(120,120,130)' : 'rgb(75,75,85)');
-    c.lineWidth = i === g2.inv.selected ? 3 : 1.5;
-    c.strokeRect(x + 1, y + 1, 42, 42);
-    if (st.count > 0) {
-      const icon = Assets.itemIcons[st.type];
-      if (icon) {
-        const sc = Math.min(32 / icon.width, 32 / icon.height);
-        c.drawImage(icon, x + 6, y + 6, icon.width * sc, icon.height * sc);
-      } else {
-        c.fillStyle = `rgb(${itemDef(st.type).color.join(',')})`;
-        c.fillRect(x + 6, y + 6, 32, 32);
-      }
-      if (st.count > 1) {
-        c.font = '13px ApocSans';
-        c.fillStyle = '#fff';
-        c.textAlign = 'right';
-        c.fillText(String(st.count), x + 40, y + 28);
-        c.textAlign = 'left';
-      }
-    }
+function invCellAt(x, y) {
+  const col = Math.floor((x - BP_X0) / BP_CELL);
+  const row = Math.floor((y - BP_Y0) / BP_CELL);
+  if (col < 0 || col >= 9 || row < 0 || row >= 4) return -1;
+  if (x - BP_X0 - col * BP_CELL >= BP_CELL) return -1;
+  if (y - BP_Y0 - row * BP_CELL >= BP_CELL) return -1;
+  return row * 9 + col;
+}
+
+function drawSlotCell(c, st, x, y, cell, opts) {
+  c.fillStyle = opts.bg || 'rgba(24,24,30,0.88)';
+  c.fillRect(x, y, cell - 4, cell - 4);
+  c.strokeStyle = opts.selected ? 'rgb(240,200,80)'
+    : opts.hover ? 'rgb(210,210,220)'
+      : opts.hotbar ? 'rgb(120,120,130)' : 'rgb(75,75,85)';
+  c.lineWidth = opts.selected || opts.hover ? 2.5 : 1.5;
+  c.strokeRect(x + 1, y + 1, cell - 6, cell - 6);
+  if (st.count <= 0) return;
+
+  const icon = Assets.itemIcons[st.type];
+  const box = cell - 16;
+  if (icon) {
+    const sc = Math.min(box / icon.width, box / icon.height);
+    c.drawImage(icon, x + (cell - 4 - icon.width * sc) / 2,
+      y + (cell - 4 - icon.height * sc) / 2, icon.width * sc, icon.height * sc);
+  } else {
+    const col = itemDef(st.type).color;
+    c.fillStyle = `rgb(${col.join(',')})`;
+    c.fillRect(x + 8, y + 8, box, box);
+  }
+
+  const def = itemDef(st.type);
+  if (def.dur > 0) {
+    const frac = Math.min(Math.max(st.durability / Math.max(1, def.dur), 0), 1);
+    c.fillStyle = 'rgba(0,0,0,0.75)';
+    c.fillRect(x + 6, y + cell - 14, cell - 16, 4);
+    c.fillStyle = frac > 0.5 ? 'rgb(110,200,110)'
+      : frac > 0.25 ? 'rgb(240,200,80)' : 'rgb(224,64,56)';
+    c.fillRect(x + 6, y + cell - 14, (cell - 16) * frac, 4);
+  }
+  if (st.count > 1) {
+    c.font = '13px ApocSans';
+    c.fillStyle = '#ffffff';
+    c.textAlign = 'right';
+    c.fillText(String(st.count), x + cell - 8, y + cell - 18);
+    c.textAlign = 'left';
   }
 }
 
+function drawInventoryPanel(c, g2) {
+  c.fillStyle = 'rgba(0,0,0,0.78)';
+  c.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  const zh = g2.lang === 0;
+  c.textBaseline = 'top';
+  c.textAlign = 'center';
+  c.font = '26px ApocSans';
+  c.fillStyle = 'rgb(240,200,80)';
+  c.fillText(zh ? '背包' : 'BACKPACK', 400, 108);
+  c.font = '14px ApocSans';
+  c.fillStyle = 'rgb(170,170,180)';
+  c.fillText(zh ? '第 1 行是热键栏 · 点击背包物品即可使用或装备'
+    : 'Row 1 is the hotbar · click a bag item to use or equip it', 400, 146);
+  c.textAlign = 'left';
+
+  const hover = g2.invHover;
+  for (let i = 0; i < g2.inv.slots.length; i++) {
+    const col = i % 9, row = Math.floor(i / 9);
+    const x = BP_X0 + col * BP_CELL, y = BP_Y0 + row * BP_CELL;
+    drawSlotCell(c, g2.inv.slots[i], x, y, BP_CELL, {
+      selected: i === g2.inv.selected,
+      hover: i === hover,
+      hotbar: row === 0,
+    });
+    if (row === 0) {
+      c.font = '11px ApocSans';
+      c.fillStyle = i === g2.inv.selected ? 'rgb(240,200,80)' : 'rgb(130,130,140)';
+      c.fillText(String(i + 1), x + 3, y + 2);
+    }
+  }
+
+  // separator between hotbar row and bag rows
+  c.fillStyle = 'rgba(240,200,80,0.35)';
+  c.fillRect(BP_X0, BP_Y0 + BP_CELL - 3, 9 * BP_CELL - 4, 1);
+
+  // tooltip
+  const tipY = BP_Y0 + 4 * BP_CELL + 16;
+  c.fillStyle = 'rgba(0,0,0,0.55)';
+  c.fillRect(150, tipY, 500, 96);
+  c.strokeStyle = 'rgba(240,200,80,0.4)';
+  c.lineWidth = 1;
+  c.strokeRect(150.5, tipY + 0.5, 499, 95);
+
+  const st = hover >= 0 ? g2.inv.slots[hover] : g2.inv.slots[g2.inv.selected];
+  if (st && st.count > 0) {
+    const def = itemDef(st.type);
+    c.textAlign = 'left';
+    c.font = '19px ApocSans';
+    c.fillStyle = 'rgb(240,200,80)';
+    const nm = `${def[zh ? 'zh' : 'en']}${st.count > 1 ? ` ×${st.count}` : ''}`;
+    c.fillText(nm, 166, tipY + 12);
+    c.font = '13px ApocSans';
+    c.fillStyle = 'rgb(150,190,230)';
+    c.fillText(ItemCategoryName[zh ? 'zh' : 'en'][def.cat], 166, tipY + 40);
+    c.font = '14px ApocSans';
+    c.fillStyle = 'rgb(215,215,222)';
+    c.fillText(itemDescription(st.type, g2.lang), 166, tipY + 62);
+    if (def.dur > 0) {
+      c.textAlign = 'right';
+      c.fillStyle = 'rgb(180,180,190)';
+      c.fillText(`${st.durability} / ${def.dur}`, 634, tipY + 40);
+      c.textAlign = 'left';
+    }
+  } else {
+    c.textAlign = 'left';
+    c.font = '15px ApocSans';
+    c.fillStyle = 'rgb(140,140,150)';
+    c.fillText(zh ? '空槽位' : 'Empty slot', 166, tipY + 36);
+  }
+
+  c.textAlign = 'center';
+  c.font = '14px ApocSans';
+  c.fillStyle = 'rgb(150,150,160)';
+  c.fillText(zh ? 'B 或 Esc 关闭' : 'B or Esc to close', 400, tipY + 116);
+  c.textAlign = 'left';
+}
+
+function onInventoryClick(x, y) {
+  const i = invCellAt(x, y);
+  if (i < 0) return;
+  const inv = g.inv;
+  if (i < HOTBAR_SLOTS) {
+    inv.selected = i;
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  const st = inv.slots[i];
+  if (st.count <= 0) return;
+  const def = itemDef(st.type);
+  if (def.cat === ItemCategory.Consumable) {
+    if (useSlotAt(inv, i, g.survival)) {
+      audio.play(Sfx.use, 1);
+      const nm = def[g.lang === 0 ? 'zh' : 'en'];
+      toast(g.lang === 0 ? `使用 ${nm}` : `Used ${nm}`, 1.6);
+    } else {
+      audio.play(Sfx.fail, 1);
+      toast(g.lang === 0 ? '现在用不上它' : "Can't use that right now", 1.2);
+    }
+    return;
+  }
+  if (def.cat === ItemCategory.Material) {
+    audio.play(Sfx.fail, 1);
+    toast(g.lang === 0 ? '材料类物品：本切片不含制作'
+      : 'Material: crafting is not in this slice', 1.6);
+    return;
+  }
+  // Weapon / placeable / throwable → move into the selected hotbar slot.
+  const a = inv.selected;
+  const tmp = inv.slots[a];
+  inv.slots[a] = inv.slots[i];
+  inv.slots[i] = tmp;
+  audio.play(Sfx.confirm, 1);
+  toast(g.lang === 0
+    ? `已装备 ${def[g.lang === 0 ? 'zh' : 'en']}`
+    : `Equipped ${def.en}`, 1.4);
+}
+
+// ── Chest transfer panel (settings → 开箱方式 = 打开面板) ──────────────────
+function drawChestPanel(c, g2) {
+  const list = activeChests(g2);
+  const ch = list[g2.chestIdx];
+  if (!ch) { g2.chestPanel = null; return; }
+  c.fillStyle = 'rgba(0,0,0,0.84)';
+  c.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  const zh = g2.lang === 0;
+  c.textBaseline = 'top';
+  c.textAlign = 'center';
+  c.font = '26px ApocSans';
+  c.fillStyle = 'rgb(240,200,80)';
+  c.fillText(zh ? '箱子' : 'CHEST', 400, 52);
+  c.textAlign = 'left';
+
+  c.font = '16px ApocSans';
+  c.fillStyle = 'rgb(240,200,80)';
+  c.fillText(zh ? '箱内' : 'In the chest', CP_X0, 104);
+  c.fillText(zh ? '背包' : 'Backpack', CP_X0, CP_BAG_Y - 26);
+
+  const panel = g2.chestPanel;
+  const hover = chestPanelCell(g2.mouseX, g2.mouseY);
+  for (const [half, y0, slots] of [
+    ['chest', CP_CHEST_Y, ch.slots],
+    ['bag', CP_BAG_Y, g2.inv.slots],
+  ]) {
+    for (let i = 0; i < slots.length && i < CP_COLS * CP_ROWS; i++) {
+      const col = i % CP_COLS, row = Math.floor(i / CP_COLS);
+      const x = CP_X0 + col * CP_CELL, y = y0 + row * CP_CELL;
+      drawSlotCell(c, slots[i], x, y, CP_CELL, {
+        hover: !!hover && hover.half === half && hover.idx === i,
+        hotbar: half === 'chest' ? false : row === 0,
+        bg: 'rgba(24,24,30,0.92)',
+      });
+      if (half === 'bag' && row === 0) {
+        c.font = '11px ApocSans';
+        c.fillStyle = 'rgb(130,130,140)';
+        c.fillText(String(i + 1), x + 3, y + 2);
+      }
+    }
+  }
+
+  // hovered slot name
+  const hovered = hover
+    ? (hover.half === 'chest' ? ch.slots[hover.idx] : g2.inv.slots[hover.idx])
+    : null;
+  c.textAlign = 'center';
+  c.font = '15px ApocSans';
+  c.fillStyle = 'rgb(220,220,228)';
+  if (hovered && hovered.count > 0) {
+    const d = itemDef(hovered.type);
+    c.fillText(`${d[zh ? 'zh' : 'en']}${hovered.count > 1 ? ` ×${hovered.count}` : ''}`
+      + ` — ${itemDescription(hovered.type, g2.lang)}`, 400, 542);
+  }
+  c.font = '14px ApocSans';
+  c.fillStyle = 'rgb(150,150,160)';
+  c.fillText(zh ? '点击搬运一整叠 · E 或 Esc 关闭'
+    : 'Click to move a whole stack · E or Esc to close', 400, 578);
+
+  // the stack riding the cursor
+  if (panel.held && panel.held.count > 0) {
+    const d = itemDef(panel.held.type);
+    const icon = Assets.itemIcons[panel.held.type];
+    const x = g2.mouseX - 18, y = g2.mouseY - 18;
+    c.fillStyle = 'rgba(24,24,30,0.95)';
+    c.fillRect(x, y, 36, 36);
+    c.strokeStyle = 'rgb(240,200,80)';
+    c.lineWidth = 2;
+    c.strokeRect(x + 1, y + 1, 34, 34);
+    if (icon) {
+      const sc = Math.min(26 / icon.width, 26 / icon.height);
+      c.drawImage(icon, x + (36 - icon.width * sc) / 2,
+        y + (36 - icon.height * sc) / 2, icon.width * sc, icon.height * sc);
+    }
+    if (panel.held.count > 1) {
+      c.font = '12px ApocSans';
+      c.fillStyle = '#fff';
+      c.textAlign = 'right';
+      c.fillText(String(panel.held.count), x + 32, y + 22);
+    }
+    c.textAlign = 'center';
+    c.font = '13px ApocSans';
+    c.fillStyle = 'rgb(240,200,80)';
+    c.fillText(d[zh ? 'zh' : 'en'], 400, 640);
+  }
+  c.textAlign = 'left';
+}
+
+// ── Settings overlay (sound + gameplay), from the menu and from pause ─────
+// Row model is shared by drawing, mouse and keyboard so the three can never
+// disagree about which row is which.
+const SETTINGS_ROWS = [
+  { kind: 'slider', key: 'master', zh: '主音量', en: 'Master volume' },
+  { kind: 'slider', key: 'sfx', zh: '音效', en: 'Sound effects' },
+  { kind: 'slider', key: 'amb', zh: '环境音', en: 'Ambience' },
+  { kind: 'lang', key: 'lang', zh: '语言', en: 'Language' },
+  { kind: 'toggle', key: 'shake', zh: '屏幕震动', en: 'Screen shake' },
+  { kind: 'toggle', key: 'autoPickup', zh: '自动拾取', en: 'Auto-pickup' },
+  { kind: 'choice', key: 'chestMode', zh: '开箱方式', en: 'Chest looting' },
+];
+const SET_ROW_Y = [186, 230, 274, 366, 410, 454, 498];
+const SET_ROW_H = 34;
+const SET_TRACK_X0 = 340, SET_TRACK_X1 = 620;
+const SET_LABEL_X = 150;
+
+function settingsRowAt(y) {
+  for (let i = 0; i < SET_ROW_Y.length; i++) {
+    if (y >= SET_ROW_Y[i] && y < SET_ROW_Y[i] + SET_ROW_H) return i;
+  }
+  return -1;
+}
+
+function settingsValueText(row) {
+  const zh = g.lang === 0;
+  if (row.kind === 'slider') return String(Settings[row.key]);
+  if (row.kind === 'lang') return zh ? '中文' : 'English';
+  if (row.kind === 'choice') {
+    return Settings.chestMode === ChestMode.Auto
+      ? (zh ? '一键全取' : 'Take all at once')
+      : (zh ? '打开面板' : 'Transfer panel');
+  }
+  const on = !!Settings[row.key];
+  return on ? (zh ? '开' : 'ON') : (zh ? '关' : 'OFF');
+}
+
+function applySettingsChange(i, dir) {
+  const row = SETTINGS_ROWS[i];
+  if (!row) return;
+  if (row.kind === 'slider') {
+    setSetting(row.key, Math.min(100, Math.max(0, Settings[row.key] + dir * 5)));
+    audio.setVolumes(Settings.master, Settings.sfx, Settings.amb);
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  if (row.kind === 'lang') {
+    g.lang = g.lang === 0 ? 1 : 0;
+    setSetting('lang', g.lang);
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  if (row.kind === 'toggle') {
+    setSetting(row.key, !Settings[row.key]);
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  setSetting('chestMode', Settings.chestMode === ChestMode.Auto
+    ? ChestMode.Panel : ChestMode.Auto);
+  audio.play(Sfx.menumove, 1);
+}
+
+function resetSettings() {
+  setSetting('master', 100); setSetting('sfx', 100); setSetting('amb', 100);
+  setSetting('shake', true); setSetting('autoPickup', true);
+  setSetting('chestMode', ChestMode.Auto);
+  audio.setVolumes(Settings.master, Settings.sfx, Settings.amb);
+  audio.play(Sfx.confirm, 1);
+}
+
+function drawSettings(c, g2) {
+  c.fillStyle = 'rgba(8,8,14,0.95)';
+  c.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  const zh = g2.lang === 0;
+  c.textBaseline = 'top';
+  c.textAlign = 'center';
+  c.font = '40px ApocSans';
+  c.fillStyle = 'rgb(240,200,80)';
+  c.fillText(zh ? '设置' : 'SETTINGS', 400, 56);
+
+  c.textAlign = 'left';
+  c.font = '20px ApocSans';
+  c.fillStyle = 'rgb(150,190,230)';
+  c.fillText(zh ? '声音' : 'SOUND', SET_LABEL_X, 148);
+  c.fillText(zh ? '玩法' : 'GAMEPLAY', SET_LABEL_X, 328);
+
+  const active = g2.settingsRow;
+  for (let i = 0; i < SETTINGS_ROWS.length; i++) {
+    const row = SETTINGS_ROWS[i];
+    const y = SET_ROW_Y[i];
+    const on = i === active;
+    if (on) {
+      c.fillStyle = 'rgba(240,200,80,0.14)';
+      c.fillRect(SET_LABEL_X - 10, y - 5, 540, SET_ROW_H);
+    }
+    c.font = '18px ApocSans';
+    c.fillStyle = on ? 'rgb(255,255,0)' : 'rgb(235,235,240)';
+    c.fillText(zh ? row.zh : row.en, SET_LABEL_X, y);
+
+    if (row.kind === 'slider') {
+      const v = Settings[row.key] / 100;
+      const ty = y + 12;
+      c.fillStyle = 'rgb(48,48,58)';
+      c.fillRect(SET_TRACK_X0, ty, SET_TRACK_X1 - SET_TRACK_X0, 8);
+      c.fillStyle = 'rgb(240,200,80)';
+      c.fillRect(SET_TRACK_X0, ty, (SET_TRACK_X1 - SET_TRACK_X0) * v, 8);
+      c.fillStyle = 'rgb(255,255,255)';
+      c.fillRect(SET_TRACK_X0 + (SET_TRACK_X1 - SET_TRACK_X0) * v - 2, ty - 4, 4, 16);
+      c.font = '16px ApocSans';
+      c.fillStyle = 'rgb(210,210,215)';
+      c.textAlign = 'right';
+      c.fillText(`${Settings[row.key]}`, 700, y + 2);
+      c.textAlign = 'left';
+    } else {
+      c.font = '17px ApocSans';
+      c.fillStyle = row.kind === 'toggle' && !Settings[row.key]
+        ? 'rgb(150,150,160)' : 'rgb(160,220,160)';
+      if (row.kind === 'toggle' && !Settings[row.key]) {
+        c.fillStyle = 'rgb(224,120,110)';
+      }
+      c.textAlign = 'right';
+      c.fillText(settingsValueText(row), 700, y + 1);
+      c.textAlign = 'left';
+    }
+  }
+
+  c.textAlign = 'center';
+  c.font = '15px ApocSans';
+  c.fillStyle = 'rgb(150,150,160)';
+  c.fillText(zh
+    ? '↑↓ 选择 · ←→ 调整 · Enter 切换 · R 恢复默认 · Esc 返回'
+    : 'Up/Down select · Left/Right adjust · Enter toggle · R reset · Esc back',
+  400, 574);
+  c.textAlign = 'left';
+}
+
+function onSettingsClick(x, y) {
+  const i = settingsRowAt(y);
+  if (i < 0) return;
+  g.settingsRow = i;
+  const row = SETTINGS_ROWS[i];
+  if (row.kind === 'slider') {
+    const frac = Math.min(1, Math.max(0, (x - SET_TRACK_X0) / (SET_TRACK_X1 - SET_TRACK_X0)));
+    setSetting(row.key, Math.round(frac * 100 / 5) * 5);
+    audio.setVolumes(Settings.master, Settings.sfx, Settings.amb);
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  applySettingsChange(i, 1);
+}
+
+function handleSettingsKey(code) {
+  if (code === 'Escape') {
+    g.settingsOpen = false;
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  if (code === 'ArrowUp') {
+    g.settingsRow = (g.settingsRow + SETTINGS_ROWS.length - 1) % SETTINGS_ROWS.length;
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  if (code === 'ArrowDown') {
+    g.settingsRow = (g.settingsRow + 1) % SETTINGS_ROWS.length;
+    audio.play(Sfx.menumove, 1);
+    return;
+  }
+  if (code === 'ArrowLeft') { applySettingsChange(g.settingsRow, -1); return; }
+  if (code === 'ArrowRight') { applySettingsChange(g.settingsRow, 1); return; }
+  if (code === 'Enter' || code === 'Space') {
+    const row = SETTINGS_ROWS[g.settingsRow];
+    if (row.kind !== 'slider') applySettingsChange(g.settingsRow, 1);
+    return;
+  }
+  if (code === 'KeyR') resetSettings();
+}
+
+// ── Main menu ─────────────────────────────────────────────────────────────
 function drawMenu() {
   ctx.fillStyle = '#14141e';
   ctx.fillRect(0, 0, 800, 800);
@@ -1060,29 +1600,29 @@ function drawMenu() {
   ctx.textAlign = 'center';
   ctx.font = '64px ApocSans';
   ctx.fillStyle = 'rgb(220,80,60)';
-  ctx.fillText('APOCALYPSE', 400, 180);
+  ctx.fillText('APOCALYPSE', 400, 170);
   ctx.font = '24px ApocSans';
   ctx.fillStyle = 'rgb(230,225,210)';
   ctx.fillText(g.lang === 0 ? '末日生存 · 网页垂直切片' : 'Survival · web vertical slice',
-    400, 270);
+    400, 260);
 
   const rows = g.lang === 0
-    ? ['开始游戏', '语言 Language: 中文']
-    : ['Start Game', 'Language: English'];
+    ? ['开始游戏', '语言 Language: 中文', '设置 Settings']
+    : ['Start Game', 'Language: English', 'Settings'];
   ctx.font = '30px ApocSans';
   for (let i = 0; i < rows.length; i++) {
     const hover = g.menuHover === i;
     ctx.fillStyle = hover ? 'rgb(255,255,0)' : '#ffffff';
-    ctx.fillText(`${hover ? '> ' : '   '}${rows[i]}   <`, 400, 380 + i * 64);
+    ctx.fillText(`${hover ? '> ' : '   '}${rows[i]}   <`, 400, 366 + i * 62);
   }
   ctx.font = '16px ApocSans';
   ctx.fillStyle = 'rgb(150,150,160)';
   ctx.fillText(g.lang === 0
     ? 'WASD 移动 · Ctrl 冲刺 · 空格 攻击 · E 互动 · R 睡觉 · B 背包 · 1-9 选槽 · Esc 暂停 · M 静音'
     : 'WASD move · Ctrl sprint · Space attack · E interact · R sleep · B bag · 1-9 slots · Esc pause · M mute',
-  400, 560);
+  400, 588);
   ctx.fillText(g.lang === 0 ? '点击"开始游戏"或按 Enter' : 'Click "Start Game" or press Enter',
-    400, 610);
+    400, 632);
   ctx.textAlign = 'left';
 }
 
@@ -1165,8 +1705,13 @@ function drawLoading() {
 }
 
 function draw() {
+  applyViewTransform();
   if (!assetsReady) { drawLoading(); return; }
-  if (g.state === 'menu') { drawMenu(); return; }
+  if (g.state === 'menu') {
+    drawMenu();
+    if (g.settingsOpen) drawSettings(ctx, g);
+    return;
+  }
   if (g.state === 'intro') { drawIntro(); return; }
 
   drawGame();
@@ -1175,11 +1720,56 @@ function draw() {
   if (g.state === 'pause') {
     if (g.controls) drawControls();
     else drawPauseOverlay(ctx, g);
+    if (g.settingsOpen) drawSettings(ctx, g);
   } else if (g.state === 'dead') {
     drawDeathOverlay(ctx, g);
   } else if (g.state === 'won') {
     drawWinOverlay(ctx, g);
   }
+}
+
+// Step a menu cursor by `d`, wrapping. A cursor of -1 means "nothing
+// highlighted yet": stepping DOWN must land on row 0 (not row 1), stepping
+// UP on the last row — so the seed depends on the direction.
+function stepIndex(cur, d, n) {
+  const base = cur < 0 ? (d > 0 ? -1 : 0) : cur;
+  return (((base + d) % n) + n) % n;
+}
+
+// ── Menu row activation (mouse and keyboard share these) ───────────────────
+function toggleLang() {
+  g.lang = g.lang === 0 ? 1 : 0;
+  setSetting('lang', g.lang);
+  audio.play(Sfx.menumove, 1);
+}
+
+function openSettings() {
+  g.settingsOpen = true;
+  g.settingsRow = 0;
+  g.controls = false;
+  audio.play(Sfx.confirm, 1);
+}
+
+function activateMenuEntry(i) {
+  if (i === 0) { g.state = 'intro'; g.introPage = 0; audio.play(Sfx.confirm, 1); }
+  else if (i === 1) toggleLang();
+  else if (i === 2) openSettings();
+}
+
+function activatePauseEntry(i) {
+  switch (i) {
+    case 0: toggleLang(); break;
+    case 1: openSettings(); break;
+    case 2: g.state = 'game'; break;
+    case 3: g.state = 'game';
+      toast(g.lang === 0 ? '本切片不含存档' : 'No saves in this slice', 1.6); break;
+    case 4: g.state = 'game';
+      toast(g.lang === 0 ? '本切片不含存档' : 'No saves in this slice', 1.6); break;
+    case 5: g.controls = true; break;
+    case 6: g.state = 'menu'; break;
+    default: break;
+  }
+  audio.play(Sfx.menumove, 1);
 }
 
 // ── Keyboard ───────────────────────────────────────────────────────────────
@@ -1196,9 +1786,16 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (g.settingsOpen) { handleSettingsKey(e.code); return; }
+
   if (g.state === 'menu') {
-    if (e.code === 'Enter' || e.code === 'Space') { g.state = 'intro'; g.introPage = 0; audio.play(Sfx.confirm, 1); }
-    else if (e.code === 'KeyL') g.lang = g.lang === 0 ? 1 : 0;
+    if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+      const d = e.code === 'ArrowUp' ? -1 : 1;
+      g.menuHover = stepIndex(g.menuHover, d, 3);
+      audio.play(Sfx.menumove, 1);
+    } else if (e.code === 'Enter' || e.code === 'Space') {
+      activateMenuEntry(g.menuHover < 0 ? 0 : g.menuHover);
+    } else if (e.code === 'KeyL') toggleLang();
     return;
   }
   if (g.state === 'intro') {
@@ -1216,18 +1813,32 @@ window.addEventListener('keydown', (e) => {
   if (g.state === 'pause') {
     if (g.controls) { g.controls = false; return; }
     if (e.code === 'Escape') { g.state = 'game'; return; }
+    if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+      const d = e.code === 'ArrowUp' ? -1 : 1;
+      g.pauseHover = stepIndex(g.pauseHover, d, 7);
+      audio.play(Sfx.menumove, 1);
+    } else if (e.code === 'Enter' || e.code === 'Space') {
+      activatePauseEntry(g.pauseHover < 0 ? 0 : g.pauseHover);
+    }
     return;
   }
 
   // state === 'game'
+  if (g.chestPanel) {
+    if (e.code === 'KeyB' || e.code === 'Escape' || e.code === 'KeyE') {
+      closeChestPanel();
+    }
+    return;
+  }
   if (g.invOpen) {
     if (e.code === 'KeyB' || e.code === 'Escape') { g.invOpen = false; return; }
+    return; // hands are in the bag: no world verbs while it is open
   }
   if (e.code === 'Escape') {
-    if (g.invOpen) { g.invOpen = false; return; }
     g.state = 'pause';
     g.pauseHover = -1;
     g.controls = false;
+    g.settingsOpen = false;
     g.attackNow = false;
     return;
   }
@@ -1253,26 +1864,55 @@ function canvasPos(e) {
   };
 }
 
+// Row geometry lives next to the drawing so hover and click can't drift.
+function menuRowAt(y) {
+  for (let i = 0; i < 3; i++) {
+    if (y >= 366 + i * 62 && y < 366 + i * 62 + 44) return i;
+  }
+  return -1;
+}
+function pauseRowAt(y) {
+  for (let i = 0; i < 7; i++) {
+    if (y >= 296 + i * 56 && y < 296 + i * 56 + 40) return i;
+  }
+  return -1;
+}
+
 canvas.addEventListener('mousemove', (e) => {
   const { x, y } = canvasPos(e);
+  g.mouseX = x;
+  g.mouseY = y;
   g.menuHover = -1;
   g.pauseHover = -1;
+  g.invHover = -1;
+
+  if (g.settingsOpen) {
+    const r = settingsRowAt(y);
+    if (r >= 0) g.settingsRow = r;
+    return;
+  }
+  if (g.chestPanel) return;
   if (g.state === 'menu') {
-    for (let i = 0; i < 2; i++)
-      if (y >= 380 + i * 64 && y < 380 + i * 64 + 44 &&
-          x > 250 && x < 550) g.menuHover = i;
+    const i = menuRowAt(y);
+    if (i >= 0 && x > 250 && x < 550) g.menuHover = i;
   } else if (g.state === 'pause' && !g.controls) {
-    for (let i = 0; i < 6; i++)
-      if (y >= 330 + i * 62 && y < 330 + i * 62 + 44) g.pauseHover = i;
+    g.pauseHover = pauseRowAt(y);
+  } else if (g.state === 'game' && g.invOpen) {
+    g.invHover = invCellAt(x, y);
   }
 });
 
 canvas.addEventListener('click', (e) => {
   const { x, y } = canvasPos(e);
+  g.mouseX = x;
+  g.mouseY = y;
+
+  if (g.settingsOpen) { onSettingsClick(x, y); return; }
+  if (g.chestPanel) { onChestPanelClick(x, y); return; }
 
   if (g.state === 'menu') {
-    if (g.menuHover === 0) { g.state = 'intro'; g.introPage = 0; audio.play(Sfx.confirm, 1); }
-    else if (g.menuHover === 1) { g.lang = g.lang === 0 ? 1 : 0; audio.play(Sfx.menumove, 1); }
+    const i = menuRowAt(y);
+    if (i >= 0 && x > 250 && x < 550) activateMenuEntry(i);
     return;
   }
   if (g.state === 'intro') {
@@ -1282,34 +1922,13 @@ canvas.addEventListener('click', (e) => {
   }
   if (g.state === 'pause') {
     if (g.controls) { g.controls = false; return; }
-    switch (g.pauseHover) {
-      case 0: g.lang = g.lang === 0 ? 1 : 0; break;
-      case 1: g.state = 'game'; break;
-      case 2: g.state = 'game'; toast(g.lang === 0 ? '本切片不含存档' : 'No saves in this slice', 1.6); break;
-      case 3: g.state = 'game'; toast(g.lang === 0 ? '本切片不含存档' : 'No saves in this slice', 1.6); break;
-      case 4: g.controls = true; break;
-      case 5: g.state = 'menu'; break;
-      default: break;
-    }
-    audio.play(Sfx.menumove, 1);
+    const i = pauseRowAt(y);
+    if (i >= 0) activatePauseEntry(i);
     return;
   }
   if (g.state === 'dead' || g.state === 'won') { startRun(); return; }
 
-  if (g.invOpen) {
-    for (let i = 0; i < g.inv.slots.length; i++) {
-      const col = i % 9, row = Math.floor(i / 9);
-      const sx = 186 + col * 48, sy = 230 + row * 48;
-      if (x >= sx && x < sx + 44 && y >= sy && y < sy + 44) {
-        const a = g.inv.selected, b = i;
-        const tmp = g.inv.slots[a];
-        g.inv.slots[a] = g.inv.slots[b];
-        g.inv.slots[b] = tmp;
-        audio.play(Sfx.menumove, 1);
-        return;
-      }
-    }
-  }
+  if (g.invOpen) { onInventoryClick(x, y); return; }
 });
 
 // ── Main loop: fixed 1/30 clamp, render every frame ───────────────────────
@@ -1351,6 +1970,11 @@ function frame(now) {
 const params = new URLSearchParams(typeof location !== 'undefined'
   ? location.search : '');
 
+// Player preferences first: the very first frame must already honour them.
+loadSettings();
+audio.setVolumes(Settings.master, Settings.sfx, Settings.amb);
+g.lang = Settings.lang;
+
 loadAssets().then(() => {
   assetsReady = true;
   if (params.has('autostart')) {
@@ -1365,6 +1989,16 @@ loadAssets().then(() => {
     else if (st === 'won') g.state = 'won';
     else if (st === 'pause') g.state = 'pause';
     else if (st === 'bag') g.invOpen = true;
+    else if (st === 'settings') { g.state = 'menu'; g.settingsOpen = true; }
+    else if (st === 'chest') {
+      const c = g.chests.find((k) => k.slots.some((s) => s.count > 0));
+      if (c) {
+        g.player.x = c.x + 6;
+        g.player.y = c.y - 60;
+        updateGame(1 / 60);
+        g.chestPanel = { held: null };
+      }
+    }
     // Scene hooks: stand in the first building / force one real swing.
     if (params.get('enter') === '1' && g.buildings.length) {
       enterBuilding(g, 0, 30, 72);
@@ -1395,6 +2029,7 @@ requestAnimationFrame((t) => { lastT = t; requestAnimationFrame(frame); });
 if (typeof window !== 'undefined') {
   window.__apoc = {
     get g() { return g; },
+    get settings() { return Settings; },
     get frameNo() { return frameNo; },
     get assetsReady() { return assetsReady; },
     startRun,

@@ -254,19 +254,23 @@ export function drawPauseOverlay(ctx, g) {
   ctx.font = FONT(44);
   ctx.fillStyle = 'rgb(240,200,80)';
   ctx.fillText(g.lang === 0 ? '暂停' : 'PAUSED', 400, 220);
+  // Order matches the pause menu rows: Language / Settings / Continue /
+  // Save / Load / Controls / Main Menu. Settings is the sound+gameplay
+  // screen, reachable from the menu and from here.
   const items = g.lang === 0
-    ? ['语言调整', '继续游戏', '保存', '读取', '操作说明', '返回主菜单']
-    : ['Language', 'Continue', 'Save', 'Load', 'Controls', 'Main Menu'];
-  ctx.font = FONT(28);
+    ? ['语言调整', '设置', '继续游戏', '保存', '读取', '操作说明', '返回主菜单']
+    : ['Language', 'Settings', 'Continue', 'Save', 'Load', 'Controls',
+      'Main Menu'];
+  ctx.font = FONT(26);
   for (let i = 0; i < items.length; i++) {
     const hover = g.pauseHover === i;
     ctx.fillStyle = hover ? 'rgb(255,255,0)' : '#ffffff';
-    ctx.fillText(`${hover ? '> ' : '   '}${items[i]}`, 400, 330 + i * 62);
+    ctx.fillText(`${hover ? '> ' : '   '}${items[i]}`, 400, 296 + i * 56);
   }
   ctx.font = FONT(18);
   ctx.fillStyle = 'rgb(150,150,150)';
   ctx.fillText(g.lang === 0 ? 'Esc 返回   鼠标点击选择' : 'Esc: back   click to choose',
-    400, 690);
+    400, 706);
   ctx.textAlign = 'left';
 }
 
@@ -299,7 +303,8 @@ export function drawWinOverlay(ctx, g) {
   ctx.textAlign = 'center';
   ctx.font = FONT(56);
   ctx.fillStyle = 'rgb(100,220,100)';
-  ctx.fillText(g.lang === 0 ? '你活了整整50天' : 'You survived fifty days', 400, 280);
+  ctx.fillText(g.lang === 0 ? `你活了整整${WIN_DAYS}天`
+    : `You survived ${WIN_DAYS} days`, 400, 280);
   ctx.font = FONT(20);
   ctx.fillStyle = 'rgb(220,220,200)';
   ctx.fillText(g.lang === 0 ? '末日圣所的门，真的存在。你走了进去。'

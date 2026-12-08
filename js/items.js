@@ -129,8 +129,14 @@ export function consumeDurability(inv, slot, hits) {
 // Consume one from the selected stack and apply its effect (Consumables
 // only; MC rule: an item whose meter is FULL cannot be used).
 export function useSelected(inv, s) {
-  if (inv.selected < 0 || inv.selected >= HOTBAR_SLOTS) return false;
-  const st = inv.slots[inv.selected];
+  return useSlotAt(inv, inv.selected, s);
+}
+
+// Same rule, but for an arbitrary slot — the backpack panel lets the player
+// click any consumable, not just the one sitting in the hotbar.
+export function useSlotAt(inv, i, s) {
+  if (i < 0 || i >= inv.slots.length) return false;
+  const st = inv.slots[i];
   if (st.count <= 0) return false;
   const d = itemDef(st.type);
   if (d.cat !== ItemCategory.Consumable) return false;
@@ -152,7 +158,43 @@ export function useSelected(inv, s) {
   if (d.heal > 0) s.health = Math.min(MC_HP_MAX, s.health + d.heal);
   if (curesBleed) stopBleeding(s);
   st.count--;
+  if (st.count <= 0) { st.type = ItemType.Bread; st.durability = 0; }
   return true;
+}
+
+// ── Read-only flavour text for the backpack tooltip ───────────────────────
+export const ItemCategoryName = {
+  zh: ['消耗品', '材料', '武器', '可放置', '可投掷'],
+  en: ['Consumable', 'Material', 'Weapon', 'Placeable', 'Throwable'],
+};
+
+// One short line: what the item DOES, in the current language. Pure text —
+// no state is read, so the same call serves hover and keyboard selection.
+export function itemDescription(t, lang) {
+  const d = itemDef(t);
+  const zh = lang === 0;
+  const bits = [];
+  if (d.hunger > 0) bits.push(zh ? `饥饿 +${d.hunger}` : `Hunger +${d.hunger}`);
+  if (d.thirst > 0) bits.push(zh ? `口渴 +${d.thirst}` : `Thirst +${d.thirst}`);
+  if (d.heal > 0) bits.push(zh ? `生命 +${d.heal}` : `Heal +${d.heal}`);
+  if (itemStopsBleeding(t) && d.heal > 0) {
+    bits.push(zh ? '止血' : 'stops bleeding');
+  }
+  if (d.cat === ItemCategory.Weapon) {
+    bits.push(zh ? `伤害 ${d.damage}` : `DMG ${d.damage}`);
+    bits.push(zh ? `范围 ${d.range}` : `range ${d.range}`);
+  }
+  if (d.cat === ItemCategory.Placeable) {
+    bits.push(zh ? '按 E 放置' : 'press E to place');
+  }
+  if (d.cat === ItemCategory.Throwable) {
+    bits.push(zh ? '按 E 投掷' : 'press E to throw');
+  }
+  if (d.cat === ItemCategory.Material) {
+    bits.push(zh ? '制作材料' : 'crafting material');
+  }
+  if (d.dur > 0) bits.push(zh ? `耐久 ${d.dur}` : `durability ${d.dur}`);
+  return bits.join(zh ? ' · ' : ' · ');
 }
 
 export function torchHeld(inv) {

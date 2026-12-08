@@ -18,6 +18,8 @@ SFX_NAMES.forEach((n, i) => { Sfx[n] = i; });
 
 export const Amb = { Day: 0, Night: 1, Count: 2 };
 
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
 export class Audio_ {
   constructor(root = 'assets/sounds/') {
     this.root = root;
@@ -26,6 +28,11 @@ export class Audio_ {
     this.voices = [];
     this.ambVoices = [];
     this.ambNow = -1;
+    // Three user faders from the settings screen; the per-clip table above
+    // is the mix balance, these multiply it.
+    this.vMaster = 1;
+    this.vSfx = 1;
+    this.vAmb = 1;
     for (let i = 0; i < SFX_NAMES.length; i++) {
       const a = new Audio(this.root + SFX_NAMES[i] + '.wav');
       a.volume = SFX_VOLUMES[i] / 100;
@@ -42,11 +49,25 @@ export class Audio_ {
     this.ok = true;
   }
 
+  // Re-apply all three faders (0..100 each). Live voices follow immediately
+  // so dragging a slider is audible.
+  setVolumes(master, sfx, amb) {
+    this.vMaster = master / 100;
+    this.vSfx = sfx / 100;
+    this.vAmb = amb / 100;
+    for (let i = 0; i < this.voices.length; i++) {
+      this.voices[i].volume = clamp01(SFX_VOLUMES[i] / 100 * this.vSfx * this.vMaster);
+    }
+    for (let i = 0; i < this.ambVoices.length; i++) {
+      this.ambVoices[i].volume = clamp01(AMB_VOLUMES[i] / 100 * this.vAmb * this.vMaster);
+    }
+  }
+
   play(s, pitch = 1) {
     if (!this.ok || this.muted || s < 0 || s >= this.voices.length) return;
     const base = this.voices[s];
     const v = base.paused || base.ended ? base : base.cloneNode();
-    v.volume = SFX_VOLUMES[s] / 100;
+    v.volume = clamp01(SFX_VOLUMES[s] / 100 * this.vSfx * this.vMaster);
     try { v.currentTime = 0; } catch { /* not seekable yet */ }
     v.playbackRate = pitch;
     v.play().catch(() => {});
@@ -68,7 +89,7 @@ export class Audio_ {
     }
     this.ambNow = a;
     const v = this.ambVoices[a];
-    v.volume = AMB_VOLUMES[a] / 100;
+    v.volume = clamp01(AMB_VOLUMES[a] / 100 * this.vAmb * this.vMaster);
     if (!this.muted) v.play().catch(() => {});
   }
 

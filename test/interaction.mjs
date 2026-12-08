@@ -18,6 +18,10 @@ function check(name, cond, extra = '') {
   else { fail++; console.log(`  FAIL ${name} ${extra}`); }
 }
 
+// The run length is a plain constant; import it directly so the assertion
+// does not depend on the game having been played to day 30.
+const { WIN_DAYS } = await import(new URL('../js/config.js', import.meta.url).pathname);
+
 const chrome = spawn(CHROME, [
   '--headless=new', `--remote-debugging-port=${PORT}`, '--no-sandbox',
   '--disable-gpu', '--window-size=800,800', '--hide-scrollbars', 'about:blank',
@@ -92,10 +96,31 @@ async function holdMs(code, keyText, ms) {
   await sleep(ms);
   await key('keyUp', code, keyText);
 }
+// Click in LOGICAL 800×800 coordinates. The canvas is letterboxed inside
+// the viewport (its backing store tracks the displayed size), so map through
+// the live rect instead of assuming one logical px equals one CSS px.
+async function clickAt(x, y) {
+  const r = await evalJs(`(() => { const b = document.getElementById('game').getBoundingClientRect();
+    return { l: b.left, t: b.top, w: b.width, h: b.height }; })()`);
+  const vx = Math.round(r.l + x * r.w / 800);
+  const vy = Math.round(r.t + y * r.h / 800);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: vx, y: vy });
+  await send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: vx, y: vy, button: 'left', clickCount: 1,
+  });
+  await send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: vx, y: vy, button: 'left', clickCount: 1,
+  });
+}
 
 await send('Runtime.enable');
 await send('Page.enable');
 await send('Log.enable');
+// Every run starts from factory settings: the assertions below write real
+// values into localStorage, and a second run must not inherit them.
+await send('Page.addScriptToEvaluateOnNewDocument', {
+  source: "try { localStorage.removeItem('apoc.settings.v1'); } catch (e) {}",
+});
 await send('Page.navigate', { url: GAME_URL });
 
 // Wait for boot: module evaluated, loop ticking, assets settled.
@@ -248,6 +273,130 @@ await evalJs('__apoc.g.lang = 1; 1');
 const hudEn = await evalJs('__apoc.g.lang');
 check('lang settable', hudEn === 1);
 await evalJs('__apoc.g.lang = 0; __apoc.g.state = "game"; 1');
+
+console.log('— run length —');
+check('WIN_DAYS is 30', WIN_DAYS === 30, String(WIN_DAYS));
+
+console.log('— settings screen (pause → Settings) —');
+await evalJs('__apoc.g.state = "game"; __apoc.g.settingsOpen = false; 1');
+await press('Escape', 'Escape');
+check('Esc pauses (settings round-trip)', await evalJs('__apoc.g.state') === 'pause');
+await press('ArrowDown', 'ArrowDown');
+await press('ArrowDown', 'ArrowDown');
+await press('Enter', '\r');
+check('pause → Settings opens', await evalJs('__apoc.g.settingsOpen') === true);
+check('cursor lands on the master row', await evalJs('__apoc.g.settingsRow') === 0);
+const master0 = await evalJs('__apoc.settings.master');
+await press('ArrowLeft', 'ArrowLeft');
+const master1 = await evalJs('__apoc.settings.master');
+check('← lowers the master volume', master1 === master0 - 5, `${master0} -> ${master1}`);
+for (let i = 0; i < 6; i++) await press('ArrowDown', 'ArrowDown');
+check('cursor reaches the chest-mode row', await evalJs('__apoc.g.settingsRow') === 6);
+await press('ArrowRight', 'ArrowRight');
+check('chest mode toggles to the panel',
+  await evalJs('__apoc.settings.chestMode') === 'panel',
+  await evalJs('__apoc.settings.chestMode'));
+const stored = await evalJs(
+  'JSON.parse(localStorage.getItem("apoc.settings.v1") || "{}")');
+check('settings persist to localStorage',
+  stored.chestMode === 'panel' && stored.master === master1,
+  JSON.stringify(stored));
+await press('Escape', 'Escape');
+check('Esc closes settings', await evalJs('__apoc.g.settingsOpen') === false);
+await press('Escape', 'Escape');
+check('Esc resumes from pause', await evalJs('__apoc.g.state') === 'game');
+
+console.log('— backpack: click a bag item to use it —');
+await evalJs(`(() => { const g = __apoc.g;
+  g.inv.selected = 0;
+  g.inv.slots[0] = { type: 0, count: 0, durability: 0 };
+  g.inv.slots[9] = { type: 0, count: 3, durability: 0 };
+  g.survival.hunger.level = 5;
+  g.invOpen = true;
+  g.toast.text = ''; g.toast.timer = 0;
+  return 1; })()`);
+await sleep(80);
+await clickAt(206, 264); // bag row 1, column 1 → slot 9
+const bagCount = await evalJs('__apoc.g.inv.slots[9].count');
+check('backpack click consumes the item', bagCount === 2, `count=${bagCount}`);
+const bpToast = await evalJs('__apoc.g.toast.text');
+check('backpack use toast shown', bpToast.includes('使用'), bpToast);
+await press('KeyB', 'b');
+check('B closes the backpack', await evalJs('__apoc.g.invOpen') === false);
+
+console.log('— chest transfer panel —');
+await evalJs(`(() => { const g = __apoc.g;
+  __apoc.settings.chestMode = 'panel';
+  const c = g.chests.find(k => k.slots.some(s => s.count > 0));
+  g.player.x = c.x + 6; g.player.y = c.y - 60;
+  g.inBuilding = -1; g.invOpen = false; g.chestPanel = null;
+  g.groundItems.length = 0;   // no stray loot stealing the E press
+  return 1; })()`);
+await sleep(200);
+await press('KeyE', 'e');
+await sleep(120);
+check('E opens the transfer panel', await evalJs('__apoc.g.chestPanel !== null'));
+await clickAt(240, 148); // chest cell (0,0)
+await sleep(60);
+check('clicking a chest slot lifts the stack',
+  await evalJs('!!(__apoc.g.chestPanel && __apoc.g.chestPanel.held'
+    + ' && __apoc.g.chestPanel.held.count > 0)'));
+await clickAt(240, 368); // bag cell (0,0)
+await sleep(60);
+const placed = await evalJs('__apoc.g.inv.slots[0].count');
+check('clicking a bag slot drops it in', placed > 0, `slots[0]=${placed}`);
+await press('Escape', 'Escape');
+check('Esc closes the transfer panel', await evalJs('__apoc.g.chestPanel') === null);
+
+console.log('— walk-over auto-pickup —');
+await evalJs(`(() => { const g = __apoc.g;
+  __apoc.settings.autoPickup = true;
+  g.chestPanel = null; g.inBuilding = -1; g.pickupTimer = 0;
+  g.groundItems.push({ type: 0, x: g.player.x - 4, y: g.player.y + 10, durability: 0 });
+  g.autoBefore = g.inv.slots.reduce((n, s) => n + s.count, 0);
+  return 1; })()`);
+await sleep(400);
+const autoBefore = await evalJs('__apoc.g.autoBefore');
+const autoAfter = await evalJs('__apoc.g.inv.slots.reduce((n, s) => n + s.count, 0)');
+check('walking over loot picks it up with no key press',
+  autoAfter > autoBefore, `${autoBefore} -> ${autoAfter}`);
+
+console.log('— screen shake setting —');
+for (const on of [false, true]) {
+  // A fresh 9999-hp dummy each time: the assertion must not depend on some
+  // earlier zombie still being alive or still standing in the same spot.
+  const armed = await evalJs(`(() => { const g = __apoc.g;
+    const src = g.enemies.find(k => k.alive);
+    if (!src) return false;
+    const t = { ...src, hp: 9999, alive: true, alerted: false, hitFlash: 0,
+      attackCd: 99, divertTimer: 0 };
+    t.x = g.player.x + 60; t.y = g.player.y; t.dir = 3;
+    g.enemies.push(t); g.__shakeDummy = t;
+    __apoc.settings.shake = ${on};
+    g.camera.shakeMag = 0; g.camera.shakeTime = 0;
+    g.attackCd = 0; g.attackNow = true;
+    return true; })()`);
+  if (!armed) { console.log('  skip screen shake (no live enemy)'); break; }
+  await sleep(120);
+  const mag = await evalJs('__apoc.g.camera.shakeMag');
+  check(on ? 'shake on → the camera shakes' : 'shake off → the camera stays still',
+    on ? mag > 0 : mag === 0, `shakeMag=${mag}`);
+  await evalJs(`(() => { const g = __apoc.g;
+    const i = g.enemies.indexOf(g.__shakeDummy);
+    if (i >= 0) g.enemies.splice(i, 1);
+    g.__shakeDummy = null;
+    __apoc.settings.shake = true;
+    return 1; })()`);
+}
+
+console.log('— win at day 30 —');
+await evalJs(`(() => { const g = __apoc.g;
+  g.state = 'game'; g.settingsOpen = false; g.chestPanel = null; g.invOpen = false;
+  g.inBuilding = -1; g.days = 29; g.timeOfDay = 0.9999; return 1; })()`);
+await sleep(500);
+const endState = await evalJs('__apoc.g.state');
+check('the run ends on day 30', endState === 'won', `state=${endState}`);
+await evalJs('__apoc.g.state = "game"; 1');
 
 console.log('— console errors —');
 check('no console errors',
