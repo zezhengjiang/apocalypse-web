@@ -24,12 +24,15 @@ C++/SFML 生存游戏 [**Apocalypse**](https://github.com/zezhengjiang/Apocalyps
 - 完整背包:36 格,带图标、堆叠数、耐久条、悬停提示
   (名称 / 类别 / 效果)、点击使用 / 点击装备
 - 箱子:**一键全取**,或点击搬运的面板(设置 → 开箱方式)
+- 合成:按 **C** 打开制作面板,14 条配方、只列材料足够的,
+  点击一行即制作(产物自动选中),`Esc` 关闭;材料不足 /
+  背包已满各有提示,材料在地面、箱子与背包里都能凑
 - 设置界面(主菜单和暂停菜单):主 / 音效 / 环境音量、语言、
   屏幕震动、走动自动拾取、开箱方式,持久化在 `localStorage`
 - Web Audio 音效 + 环境底噪,HiDPI 清晰 canvas
   (后备存储尺寸 = 显示尺寸 × devicePixelRatio)
 
-不在切片里(后续移植):合成台、商店、交易、地图、存档、NPC 剧情面板。
+不在切片里(后续移植):商店、交易、地图、存档、NPC 剧情面板。
 
 ## 操作
 
@@ -39,6 +42,7 @@ C++/SFML 生存游戏 [**Apocalypse**](https://github.com/zezhengjiang/Apocalyps
 | Ctrl | 疾跑(需要饥饿) |
 | 空格 | 挥砍 |
 | E | 拾取 / 开箱 / 进出建筑 / 放置 / 投掷 / 使用 |
+| C | 合成 —— 面板只列材料足够的配方,点击制作,`Esc` 关闭 |
 | R | 睡到天亮(安全区,或室内的床) |
 | B | 背包 —— 点快捷栏格子选中,点包内物品使用 / 装备 |
 | 1–9 | 选快捷栏格子 |
@@ -58,9 +62,9 @@ python3 -m http.server 8000
 
 `test/interaction.mjs` 用 DevTools 协议驱动一个**真实的无头 Chromium** ——
 主菜单 → 开场叙事 → 移动 → 战斗 → 拾取 → 箱子 → 建筑进出 →
-背包 / 暂停 → 睡觉 → 整条 E 动词链 → 设置界面 → 点击使用背包 →
-箱子搬运面板 —— 任何 console 报错都会让它失败。需要 `:8777` 上有一个
-静态服务器,并且 `chromium` 在 `PATH` 里:
+背包 / 暂停 → 合成面板 → 睡觉 → 整条 E 动词链 → 设置界面 →
+点击使用背包 → 箱子搬运面板 —— 任何 console 报错都会让它失败。
+需要 `:8777` 上有一个静态服务器,并且 `chromium` 在 `PATH` 里:
 
 ```sh
 python3 -m http.server 8777 &
@@ -69,7 +73,7 @@ node test/interaction.mjs
 
 校验用的 URL 钩子(截图用,平时无害):
 `?autostart=1` 跳过主菜单,`&tod=0.95` 钉死时钟,
-`&state=dead|won|pause|bag|settings|chest` 摆出某个覆盖层,
+`&state=dead|won|pause|bag|settings|chest|craft` 摆出某个覆盖层,
 `&enter=1`、`&swing=1`、`&horde=1`、`&debug=1`。
 
 ## 目录结构

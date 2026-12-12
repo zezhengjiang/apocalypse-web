@@ -4,8 +4,13 @@
 
 import {
   STAT_DISPLAY_SCALE, STAT_DISPLAY_MAX, WIN_DAYS, HOTBAR_SLOTS,
+  CL_X, CL_Y, CL_W, CL_H, CL_ROW_X, CL_ROW_Y0, CL_ROW_W, CL_ROW_BOX,
+  CL_ROW_H, CL_ROWS, CL_HINT_Y,
 } from './config.js';
-import { ITEM_DEFS, itemDef } from './items.js';
+import {
+  ITEM_DEFS, itemDef, panelRowFirst, recipeVisibleCount, recipeVisibleNth,
+  recipeAt, craftRowStats, craftHintText, craftOverflow, craftOverflowText,
+} from './items.js';
 import { isHordeNight } from './enemy.js';
 import { Assets } from './assets.js';
 
@@ -245,6 +250,101 @@ export function drawSleepHint(ctx, g) {
 }
 
 // ── Overlays ─────────────────────────────────────────────────────────────
+// ── Crafting panel (C key) — port of ui_craft.cpp drawCraftPanel ───────────
+// Modal over the FROZEN run (state flipped to pause on open — same contract
+// as the chest panel). Lists ONLY craftable recipes; `craftSel` is the
+// scroll anchor and `craftHover` the pointer row, both absolute visible
+// indices, and the rows are painted from the SAME CL_* constants the click
+// hit-test uses, so pixels and mouse cannot drift apart.
+export function drawCraftPanel(ctx, g) {
+  // modalDim(195) — darker than the pause dim: nothing behind matters.
+  ctx.fillStyle = 'rgba(0,0,0,0.765)';
+  ctx.fillRect(0, 0, 800, 800);
+  if (!Assets.fontOk) return;
+  ctx.textBaseline = 'top';
+  const zh = g.lang === 0;
+
+  // Panel chrome: shadow + board, gold outline = live (the debug panel's is
+  // cyan in C++; this port has no debug panel).
+  ctx.fillStyle = 'rgba(0,0,0,0.588)';
+  ctx.fillRect(CL_X + 4, CL_Y + 4, CL_W, CL_H);
+  ctx.fillStyle = 'rgba(18,18,26,0.965)';
+  ctx.fillRect(CL_X, CL_Y, CL_W, CL_H);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgb(240,200,80)';
+  ctx.strokeRect(CL_X + 1, CL_Y + 1, CL_W - 2, CL_H - 2);
+
+  ctx.textAlign = 'center';
+  ctx.font = FONT(30);
+  ctx.fillStyle = 'rgb(240,200,80)';
+  ctx.fillText(zh ? '制作' : 'CRAFTING', 400, 252);
+  ctx.font = FONT(14);
+  ctx.fillStyle = 'rgb(170,170,185)';
+  ctx.fillText(zh ? '材料足够时显示 · 制作消耗材料'
+    : 'shown when you have the materials - crafting spends them', 400, 288);
+
+  const avail = recipeVisibleCount(g.inv);
+  const emptyMsg = avail === 0;
+  // Sliding window: paint ABSOLUTE rows [first, first+CL_ROWS) clipped to
+  // `avail`, each on its screen row — so `craftSel` can never live outside
+  // the picture, however many recipes exist.
+  const first = panelRowFirst(g.craftSel, avail);
+  ctx.textAlign = 'left';
+  for (let nth = first; nth < avail && nth < first + CL_ROWS; nth++) {
+    const r = recipeAt(recipeVisibleNth(g.inv, nth));
+    const y = CL_ROW_Y0 + (nth - first) * CL_ROW_H;
+    const on = nth === g.craftHover;
+    ctx.fillStyle = on ? 'rgba(240,200,80,0.922)' : 'rgba(34,34,46,0.941)';
+    ctx.fillRect(CL_ROW_X, y, CL_ROW_W, CL_ROW_BOX);
+    ctx.lineWidth = on ? 2 : 1;
+    const inset = on ? 1 : 0.5;
+    ctx.strokeStyle = on ? 'rgb(255,236,170)' : 'rgb(110,110,124)';
+    ctx.strokeRect(CL_ROW_X + inset, y + inset,
+      CL_ROW_W - inset * 2, CL_ROW_BOX - inset * 2);
+
+    // "> out ×N   <- in0×n + in1×n" (a count of 0 = no second ingredient)
+    const od = itemDef(r.out);
+    const i0 = itemDef(r.in[0].type);
+    const i1 = itemDef(r.in[1].type);
+    let line = on ? '> ' : '  ';
+    line += zh ? od.zh : od.en;
+    line += ` ×${r.outCount}`;
+    line += zh ? '   ←  ' : '   <-  ';
+    line += zh ? i0.zh : i0.en;
+    if (r.in[0].count > 0) line += `×${r.in[0].count}`;
+    if (r.in[1].count > 0) {
+      line += ' + ';
+      line += zh ? i1.zh : i1.en;
+      line += `×${r.in[1].count}`;
+    }
+    ctx.font = FONT(18);
+    ctx.fillStyle = on ? 'rgb(20,20,26)' : 'rgb(232,232,238)';
+    ctx.fillText(line, CL_ROW_X + 12, y + 12);
+
+    // Right-aligned decision numbers: WHY this row, not the one above.
+    const chip = craftRowStats(zh, od);
+    if (chip) {
+      ctx.font = FONT(14);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = on ? 'rgb(70,52,16)' : 'rgb(168,174,190)';
+      ctx.fillText(chip, CL_ROW_X + CL_ROW_W - 12, y + 16);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  // ONE footer line: the hint folds in the empty state, plus the overflow
+  // marker counting what the window is hiding (a bare "……" would say
+  // "something" without saying how much or which way).
+  let foot = craftHintText(zh, emptyMsg, false);
+  const of = craftOverflowText(zh, craftOverflow(first, avail));
+  if (of) foot += `   ${of}`;
+  ctx.textAlign = 'center';
+  ctx.font = FONT(emptyMsg ? 16 : 14);
+  ctx.fillStyle = emptyMsg ? 'rgb(200,200,200)' : 'rgb(150,150,150)';
+  ctx.fillText(foot, 400, CL_HINT_Y);
+  ctx.textAlign = 'left';
+}
+
 export function drawPauseOverlay(ctx, g) {
   ctx.fillStyle = 'rgba(0,0,0,0.627)';
   ctx.fillRect(0, 0, 800, 800);

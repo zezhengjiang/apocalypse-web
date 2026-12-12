@@ -1,12 +1,13 @@
 // ── Items & inventory — port of items.hpp / items.cpp ───────────────
 // Deterministic world loot, 36-slot inventory (0..8 hotbar), chests,
-// buildings and the daily airdrop crate. Crafting / shop / NPC trade are
-// NOT part of the web vertical slice.
+// buildings, the daily airdrop crate and the 14 crafting recipes. Shop / NPC
+// trade are NOT part of the web vertical slice.
 import {
   ROOMS_N, ROOM_PX, WALL_THICK, STACK_MAX, HOTBAR_SLOTS, BACKPACK_SLOTS,
   INV_SLOTS, ITEM_BOX, ITEM_PICKUP_TOL, WEAPON_DURABILITY_PER_HIT,
   TORCH_START_DUR, CAMPFIRE_START_DUR, MOLOTOV_PATCH_RADIUS, WIN_DAYS,
   MC_FOOD_MAX, MC_HP_MAX, MC_SPRINT_FOOD_MIN,
+  TORCH_BURN_TICK_SEC, CAMPFIRE_BURN_TICK_SEC, CL_ROWS,
 } from './config.js';
 import { hash32 } from './rng.js';
 import { district, districtAtRoom, DistrictTag, LootFlavor } from './district.js';
@@ -658,4 +659,234 @@ export function blockedByBuildings(buildings, l, t, r, b, cl, ct, cr, cb) {
     return true;
   }
   return false;
+}
+
+// ── Crafting recipes (1:1 port of C++ items.cpp kRecipes) ──────────────────
+// Two inputs, one output; `count: 0` marks an ABSENT second ingredient (a
+// single-input recipe keeps the slot so the row renderer and the consume
+// loop stay uniform). Every input is obtainable from ≥2 flavours, so no
+// recipe needs one lucky district: the Bat is the cheap FIRST craft (pure
+// planks, it teaches the loop), Bandage closes the survival loop, Knife is
+// the cheap speed gate, Iron Pipe the priciest Industrial payoff, Torch the
+// placeholder output (a Material, so E refuses it).
+const kRecipes = [
+  { in: [{ type: ItemType.Cloth, count: 2 }, { type: ItemType.Alcohol, count: 1 }], out: ItemType.Bandage, outCount: 1 },
+  { in: [{ type: ItemType.Plank, count: 1 }, { type: ItemType.Cloth, count: 1 }], out: ItemType.Torch, outCount: 1 },
+  { in: [{ type: ItemType.Plank, count: 2 }, { type: ItemType.MetalParts, count: 2 }], out: ItemType.IronPipe, outCount: 1 },
+  { in: [{ type: ItemType.Plank, count: 2 }, { type: ItemType.Medkit, count: 0 }], out: ItemType.Bat, outCount: 1 }, // 1 input
+  { in: [{ type: ItemType.MetalParts, count: 1 }, { type: ItemType.Cloth, count: 1 }], out: ItemType.Knife, outCount: 1 },
+  // ── herb line: a cheaper-but-weaker field heal (herbs, no alcohol), and
+  //    the fresh-herbs → bandage path that does not need shelter alcohol ──
+  { in: [{ type: ItemType.Herb, count: 2 }, { type: ItemType.Medkit, count: 0 }], out: ItemType.Poultice, outCount: 1 },
+  { in: [{ type: ItemType.Herb, count: 1 }, { type: ItemType.Cloth, count: 1 }], out: ItemType.Bandage, outCount: 1 },
+  // ── the rope → spear chain: the first recipe whose INPUT is another
+  //    craft (Cloth ×2), so loot → rope → spear finally has depth, and it
+  //    gives cloth a non-bandage sink ──
+  { in: [{ type: ItemType.Cloth, count: 2 }, { type: ItemType.Cloth, count: 0 }], out: ItemType.Rope, outCount: 1 }, // 1 input
+  { in: [{ type: ItemType.Rope, count: 1 }, { type: ItemType.Plank, count: 1 }], out: ItemType.Spear, outCount: 1 },
+  { in: [{ type: ItemType.Alcohol, count: 1 }, { type: ItemType.Herb, count: 1 }], out: ItemType.Antiseptic, outCount: 1 },
+  // ── combat prep: night materials, night payoff — two Metal Parts (the
+  //    repair currency) and one Plank buy a one-shot control tool ──
+  { in: [{ type: ItemType.MetalParts, count: 2 }, { type: ItemType.Plank, count: 1 }], out: ItemType.BearTrap, outCount: 1 },
+  // ── the wood-to-flame craft: competes with repairing and with the pipe ──
+  { in: [{ type: ItemType.Plank, count: 1 }, { type: ItemType.Cloth, count: 1 }], out: ItemType.Campfire, outCount: 1 },
+  // ── the bandage's own inputs turned to the opposite use: the same still
+  //    that dresses a wound now burns one ──
+  { in: [{ type: ItemType.Alcohol, count: 1 }, { type: ItemType.Cloth, count: 1 }], out: ItemType.Molotov, outCount: 1 },
+  // ── the two cheapest night materials buy the ONE tool that wins without
+  //    a fight: no damage, the heavy bodies laugh at it — a crossing, not a
+  //    shortcut ──
+  { in: [{ type: ItemType.MetalParts, count: 1 }, { type: ItemType.Cloth, count: 1 }], out: ItemType.Rattle, outCount: 1 },
+];
+
+export function recipeCount() {
+  return kRecipes.length;
+}
+
+export function recipeAt(idx) {
+  return kRecipes[idx]; // panel/tests only ever ask for visible rows
+}
+
+// Ingredients-only view: a full bag does NOT hide a recipe here — the panel
+// still offers it and craftRecipe's output-fit check explains the failure
+// (its toast covers "背包已满 / Inventory full").
+export function canCraftRecipe(inv, r) {
+  for (const inp of r.in) {
+    if (inp.count <= 0) continue;
+    let have = 0;
+    for (const s of inv.slots) if (s.count > 0 && s.type === inp.type) have += s.count;
+    if (have < inp.count) return false;
+  }
+  return true;
+}
+
+// The whole bag is ONE board (hotbar ++ backpack): canCraftRecipe counts
+// across all INV_SLOTS, so the consume and fit passes MUST use the same set.
+// Materials stranded in the backpack must not burn hotbar ingredients and
+// produce nothing — one scan scope, no half-craft, no silent loss.
+export function craftRecipe(inv, r) {
+  if (!canCraftRecipe(inv, r)) return false; // stale selection / materials spent elsewhere
+
+  const od = itemDef(r.out);
+  const need = Math.max(1, r.outCount);
+  // Weapons never merge (durability lives on the instance): a crafted
+  // second pipe is a second SLOT, never count 2 on the first.
+  const mergeable = od.cat !== ItemCategory.Weapon;
+
+  // 1. FIT CHECK BEFORE ANY CONSUMPTION — where the output lands. No home ⇒
+  //    return false with every input intact: a full bag never half-crafts.
+  //    Consuming can only EMPTY slots, never fill one, so `place` stays
+  //    valid, and no recipe crafts an item it also consumes.
+  let place = -1;
+  if (mergeable) {
+    for (let i = 0; i < INV_SLOTS; i++) {
+      const s = inv.slots[i];
+      if (s.count > 0 && s.type === r.out && s.count + need <= STACK_MAX) { place = i; break; }
+    }
+  }
+  if (place < 0) {
+    for (let i = 0; i < INV_SLOTS; i++) if (inv.slots[i].count === 0) { place = i; break; }
+  }
+  if (place < 0) return false; // no home (bag full) — inputs untouched
+
+  // 2. CONSUME. Sufficiency is already proven; counting down keeps two
+  //    inputs of the SAME type from double-spending.
+  for (const inp of r.in) {
+    if (inp.count <= 0) continue;
+    let left = inp.count;
+    for (let i = 0; i < INV_SLOTS && left > 0; i++) {
+      const s = inv.slots[i];
+      if (s.count <= 0 || s.type !== inp.type) continue;
+      const take = Math.min(s.count, left);
+      s.count -= take;
+      left -= take;
+    }
+    if (left > 0) return false; // unreachable (proven above) — belt and braces
+  }
+
+  // 3. PRODUCE into the reserved home, at full life.
+  if (mergeable && inv.slots[place].count > 0 && inv.slots[place].type === r.out) {
+    inv.slots[place].count += need;
+  } else {
+    inv.slots[place] = makeStack(r.out, need, od.dur);
+  }
+  return true;
+}
+
+// Only craftable recipes are listed — the strict, advertised rule.
+export function recipeVisibleCount(inv) {
+  let n = 0;
+  for (let i = 0; i < recipeCount(); i++) if (canCraftRecipe(inv, recipeAt(i))) ++n;
+  return n;
+}
+
+// Visible nth → absolute recipe index (-1 when the list shrank under it).
+export function recipeVisibleNth(inv, nth) {
+  if (nth < 0) return -1;
+  let seen = 0;
+  for (let i = 0; i < recipeCount(); i++) {
+    if (!canCraftRecipe(inv, recipeAt(i))) continue;
+    if (seen === nth) return i;
+    ++seen;
+  }
+  return -1;
+}
+
+// ── Craft panel window/footer helpers (1:1 port of C++ ui.hpp) ─────────────
+// Pure (no canvas, no state) for the same reason the C++ ones are: the
+// DRAW, the hover, the click and the footer hint all take `first` from this
+// ONE function, so they can never disagree about which recipe a row shows.
+
+// First VISIBLE row for a given cursor — THE sliding-window rule: the window
+// FOLLOWS the cursor (bottom-anchored past page 1) so the selected row is
+// always drawn, then tail-clamps so a stale/overshot cursor lands on the
+// LAST page, never an empty one.
+//   sel < avail ≤ CL_ROWS → 0 (one page, nothing to scroll)
+//   else → clamp(sel - CL_ROWS + 1, 0, avail - CL_ROWS)
+export function panelRowFirst(sel, avail) {
+  if (sel < 0 || avail <= CL_ROWS) return 0;
+  const first = sel - CL_ROWS + 1;
+  const maxFirst = avail - CL_ROWS; // tail-anchored
+  if (first < 0) return 0;
+  return first > maxFirst ? maxFirst : first;
+}
+
+// Rows hidden above/below the current window. The counts must never claim
+// rows the panel is not hiding, so `first` is clamped here as well: above +
+// CL_ROWS + below always equals `avail`.
+export function craftOverflow(first, avail) {
+  const o = { above: 0, below: 0 };
+  if (avail <= CL_ROWS) return o; // everything fits on one page
+  const maxFirst = avail - CL_ROWS;
+  const f = first < 0 ? 0 : (first > maxFirst ? maxFirst : first);
+  o.above = f;
+  o.below = avail - f - CL_ROWS;
+  return o;
+}
+
+// The marker appended to the footer, or "" when everything fits. A bare
+// "……" told the player "something" without saying how much or which way;
+// counting is both clearer and testable.
+export function craftOverflowText(zh, o) {
+  if (o.above <= 0 && o.below <= 0) return '';
+  let out = '';
+  if (o.above > 0) out += zh ? `↑ 上面 ${o.above} 条` : `↑ ${o.above} more above`;
+  if (o.above > 0 && o.below > 0) out += '  ·  ';
+  if (o.below > 0) out += zh ? `↓ 下面 ${o.below} 条` : `↓ ${o.below} more below`;
+  return out;
+}
+
+// A hint is a PROMISE: this line names keys, so it may only name keys the
+// handler actually has. The C++ panel is pointer-only (no keyboard cursor in
+// that game), so the hint says CLICK, never ↑↓/Enter.
+// `debugSession` mirrors C++'s F1 gate; this port has no debug session, so
+// the caller passes false and the empty state never points at a key that
+// cannot stock the bag.
+export function craftHintText(zh, empty, debugSession) {
+  if (empty) {
+    let s = zh ? '没有可制作的配方（材料不足）'
+      : 'No recipe is craftable (need more materials)';
+    if (debugSession) s += zh ? ' — 或先用 F1 调试补给' : ' - or stock via F1';
+    return s;
+  }
+  return zh ? '点击制作   Esc 关闭' : 'Click: craft   Esc: close';
+}
+
+const fmtNum = (v) => String(v);
+
+// WHY this row and not the one above it: the row already names the output
+// and its inputs, but 长矛 and 铁管 both want plank-ish loot, so without
+// "距 145" vs "距 120" the new weapon's whole point is invisible. One line
+// per category, only the numbers that actually decide.
+export function craftRowStats(zh, d) {
+  if (d.cat === ItemCategory.Weapon) {
+    return `${zh ? '伤 ' : 'dmg '}${fmtNum(d.damage)}`
+      + `${zh ? ' · 距 ' : ' · rng '}${fmtNum(d.range)}`
+      + `${zh ? ' · 速 ' : ' · '}${fmtNum(d.cd)}s`;
+  }
+  if (d.cat === ItemCategory.Consumable) {
+    if (d.heal > 0) return `${zh ? '回复 ' : 'heal '}${fmtNum(d.heal)}`;
+    if (d.hunger > 0) return `${zh ? '饱食 ' : 'food '}${fmtNum(d.hunger)}`;
+    if (d.thirst > 0) return `${zh ? '解渴 ' : 'water '}${fmtNum(d.thirst)}`;
+    return '';
+  }
+  // Throwables are SPENT on E (the throw IS the use): the chip says the
+  // verb, because E is also "use" for every consumable in the hotbar.
+  if (d.cat === ItemCategory.Throwable) return zh ? 'E 投掷' : 'E: throw';
+  // Placeables are SET DOWN, not consumed: the chip has to say so. The
+  // campfire also carries a burn lifetime in `dur`, printed the way the
+  // torch prints its fuel — the number you are about to spend.
+  if (d.cat === ItemCategory.Placeable) {
+    let verb = zh ? 'E 放置' : 'E: place';
+    if (d.dur > 0) {
+      verb += `${zh ? ' · 燃 ' : ' · burn '}${fmtNum(d.dur * CAMPFIRE_BURN_TICK_SEC)}s`;
+    }
+    return verb;
+  }
+  // Material: the torch's durability is FUEL (1 dur = TORCH_BURN_TICK_SEC
+  // of burning), the only material with a number worth printing.
+  if (d.dur > 0) {
+    return `${zh ? '燃烧 ' : 'fuel '}${fmtNum(d.dur * TORCH_BURN_TICK_SEC)}s`;
+  }
+  return '';
 }

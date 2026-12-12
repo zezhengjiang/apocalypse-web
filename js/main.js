@@ -22,6 +22,7 @@ import {
   METERS_PER_PX, HAZARD_EXHAUST_MULT, FX_SLASH_LIFE, FX_IMPACT_LIFE,
   FX_SPARK_LIFE, FX_SLASH_PUSH, FX_SPARKS_HIT, FX_SPARKS_KILL,
   MC_BLEED_MAX_STACKS, Dir, Frame,
+  CL_ROW_X, CL_ROW_Y0, CL_ROW_W, CL_ROW_H, CL_ROWS, CRAFT_TOAST_SEC,
 } from './config.js';
 import { Audio_, Sfx, Amb } from './audio.js';
 import { Assets, loadAssets } from './assets.js';
@@ -34,7 +35,8 @@ import {
   pickupOverlap, generateChests, generateBuildings, syncAirdropChest,
   airdropPos, airdropBearing, airdropLabel, chestEmpty, invMoveIn,
   blockedByWorldEntities, blockedByBuildings, itemDescription,
-  ItemCategoryName,
+  ItemCategoryName, recipeAt, canCraftRecipe, craftRecipe,
+  recipeVisibleCount, recipeVisibleNth, panelRowFirst,
 } from './items.js';
 import {
   loadSettings, saveSettings, setSetting, Settings, ChestMode,
@@ -60,6 +62,7 @@ import { drawWorldPass } from './render.js';
 import {
   drawHud, drawAirdropChip, drawHotbar, drawToast, drawDistrictBanner,
   drawSleepHint, drawPauseOverlay, drawDeathOverlay, drawWinOverlay,
+  drawCraftPanel,
 } from './hud.js';
 
 // ── Run state ──────────────────────────────────────────────────────────────
@@ -69,6 +72,9 @@ function makeG() {
     lang: 0,                 // 0 zh / 1 en
     introPage: 0,
     controls: false,         // pause → 操作说明 overlay
+    craftOpen: false,        // C → crafting panel (state flips to pause behind it)
+    craftSel: 0,             // scroll anchor: the visible row the pointer/click last took
+    craftHover: -1,          // recipe under the pointer (absolute, -1 = none)
     invOpen: false,
     settingsOpen: false,     // main menu / pause → settings overlay
     settingsHover: -1,
@@ -1135,7 +1141,10 @@ function drawGame() {
   drawHotbar(ctx, g);
   drawAirdropChip(ctx, g);
   drawSleepHint(ctx, g);
-  drawToast(ctx, g);
+  // The craft panel re-draws the toast ON TOP of itself (a hint painted
+  // under the panel's dim would be wasted ink); skip it there so the text
+  // is composited exactly once.
+  if (!g.craftOpen) drawToast(ctx, g);
   drawDistrictBanner(ctx, g);
   if (g.chestPanel) drawChestPanel(ctx, g);
   else if (g.invOpen) drawInventoryPanel(ctx, g);
@@ -1309,8 +1318,8 @@ function onInventoryClick(x, y) {
   }
   if (def.cat === ItemCategory.Material) {
     audio.play(Sfx.fail, 1);
-    toast(g.lang === 0 ? '材料类物品：本切片不含制作'
-      : 'Material: crafting is not in this slice', 1.6);
+    toast(g.lang === 0 ? '材料类物品：按 C 打开制作'
+      : 'Material: press C to craft', 1.6);
     return;
   }
   // Weapon / placeable / throwable → move into the selected hotbar slot.
@@ -1718,7 +1727,18 @@ function draw() {
   updateHudAlpha(lastDt);
 
   if (g.state === 'pause') {
-    if (g.controls) drawControls();
+    if (g.craftOpen) {
+      // Re-derive the hover EVERY frame from the current pointer — the same
+      // rule C++'s draw loop applies via modalHover(), so a pointer that
+      // stopped moving still lands on the row it sits on (an event-only
+      // hover would freeze at the last mousemove). The scroll anchor
+      // follows it, so the window and the pointer agree frame after frame.
+      onCraftHover(g.mouseX, g.mouseY);
+      drawCraftPanel(ctx, g);
+      // The toast belongs ON TOP of the panel: 已制作 / 背包已满 / 材料不足
+      // must read while the list is up (C++ draws it after drawCraftPanel).
+      drawToast(ctx, g);
+    } else if (g.controls) drawControls();
     else drawPauseOverlay(ctx, g);
     if (g.settingsOpen) drawSettings(ctx, g);
   } else if (g.state === 'dead') {
@@ -1741,6 +1761,99 @@ function toggleLang() {
   g.lang = g.lang === 0 ? 1 : 0;
   setSetting('lang', g.lang);
   audio.play(Sfx.menumove, 1);
+}
+
+// ── Crafting panel (C key; 1:1 port of C++ openCraftModal/craftSelected) ───
+// State flips to `pause` behind it — the world freezes exactly as it does
+// for the chest panel, so you cannot be bitten while reading recipes. The
+// panel lists ONLY recipes whose materials are in the bag; `craftSel` is the
+// scroll anchor (the window follows it, see panelRowFirst) and `craftHover`
+// is the row under the pointer, the same two-integer model every other
+// surface in this file uses.
+
+// Screen-row → the row under the pointer, hit-tested from the SAME CL_*
+// constants the drawer paints with (C++ shares one geometry between ui.hpp's
+// craftRowAt and drawCraftPanel). The 6 px gap belongs to the row ABOVE it.
+function craftRowAt(x, y) {
+  if (y < CL_ROW_Y0 || y >= CL_ROW_Y0 + CL_ROWS * CL_ROW_H) return -1;
+  if (x < CL_ROW_X || x >= CL_ROW_X + CL_ROW_W) return -1;
+  return Math.floor((y - CL_ROW_Y0) / CL_ROW_H);
+}
+
+function openCraft() {
+  if (g.craftOpen) return; // one modal at a time (the focus trap)
+  g.state = 'pause';
+  g.craftOpen = true;
+  g.craftSel = 0; // first craftable row
+  g.craftHover = -1;
+  g.controls = false;
+  audio.play(Sfx.menumove, 1);
+}
+
+function closeCraft() {
+  g.craftOpen = false;
+  g.craftHover = -1;
+  g.state = 'game'; // back to the field, exactly where we froze
+  audio.play(Sfx.menumove, 1);
+}
+
+function craftSelected(nth) {
+  const idx = recipeVisibleNth(g.inv, nth);
+  if (idx < 0) return; // stale row (materials spent) — panel re-filters next frame
+  const r = recipeAt(idx);
+  if (craftRecipe(g.inv, r)) {
+    audio.play(Sfx.confirm, 1);
+    const od = itemDef(r.out);
+    toast(g.lang === 0 ? `已制作 ${od.zh}` : `Crafted ${od.en}`, CRAFT_TOAST_SEC);
+    // HAND-OFF: the cursor lands on the fresh output, so a crafted torch is
+    // SELECTED the instant it exists — in hand, ready for tonight (and for
+    // its first burn tick) — instead of hunting it in slots 5..9. For every
+    // other output the cursor simply parks on the new item: harmless, and
+    // the same rule in both cases.
+    for (let i = 0; i < HOTBAR_SLOTS; i++) {
+      if (g.inv.slots[i].count > 0 && g.inv.slots[i].type === r.out) {
+        g.inv.selected = i;
+        break;
+      }
+    }
+    // STAY open: the panel is the batch's unit, and a re-craft of the same
+    // row (now missing) steps to the next instead of dead-air.
+    const avail = recipeVisibleCount(g.inv);
+    if (g.craftSel >= avail) g.craftSel = avail > 0 ? avail - 1 : 0;
+    if (avail === 0) closeCraft(); // nothing left to make — the point is reached
+    return;
+  }
+  // Both failure reasons get their OWN bilingual line: never a silent
+  // refusal. canCraftRecipe re-reads the inventory AFTER the failed attempt
+  // (inputs are untouched by design), so this is faithful.
+  audio.play(Sfx.fail, 1);
+  const full = canCraftRecipe(g.inv, r); // materials OK ⇒ the bag is full
+  toast(full ? (g.lang === 0 ? '背包已满' : 'Inventory full')
+    : (g.lang === 0 ? '材料不足' : 'Need more materials'), 1.4);
+}
+
+function onCraftHover(x, y) {
+  const r = craftRowAt(x, y);
+  const n = recipeVisibleCount(g.inv);
+  if (r < 0) { g.craftHover = -1; return; }
+  const abs = panelRowFirst(g.craftSel, n) + r;
+  if (abs >= n) { g.craftHover = -1; return; }
+  g.craftHover = abs;
+  // The scroll anchor follows the pointer (C++: `craftSel_ = modalHover()`),
+  // so the window always contains the row being highlighted — the same
+  // two-integer model every other row-list panel in this file uses.
+  g.craftSel = abs;
+}
+
+function onCraftClick(x, y) {
+  const r = craftRowAt(x, y);
+  const n = recipeVisibleCount(g.inv);
+  if (r < 0) return;
+  const abs = panelRowFirst(g.craftSel, n) + r;
+  if (abs < n) {
+    g.craftSel = abs;
+    craftSelected(abs);
+  }
 }
 
 function openSettings() {
@@ -1811,6 +1924,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (g.state === 'pause') {
+    if (g.craftOpen) { if (e.code === 'Escape') closeCraft(); return; }
     if (g.controls) { g.controls = false; return; }
     if (e.code === 'Escape') { g.state = 'game'; return; }
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
@@ -1843,6 +1957,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.code === 'KeyB') { g.invOpen = !g.invOpen; audio.play(Sfx.menumove, 1); return; }
+  if (e.code === 'KeyC') { openCraft(); return; }
   if (e.code === 'KeyE') { onEKey(); return; }
   if (e.code === 'KeyR') { restUntilDawn(); return; }
   if (e.code === 'Space') { g.attackNow = true; return; }
@@ -1892,6 +2007,7 @@ canvas.addEventListener('mousemove', (e) => {
     return;
   }
   if (g.chestPanel) return;
+  if (g.craftOpen) { onCraftHover(x, y); return; }
   if (g.state === 'menu') {
     const i = menuRowAt(y);
     if (i >= 0 && x > 250 && x < 550) g.menuHover = i;
@@ -1920,6 +2036,7 @@ canvas.addEventListener('click', (e) => {
     else { g.introPage++; audio.play(Sfx.menumove, 1); }
     return;
   }
+  if (g.craftOpen) { onCraftClick(x, y); return; }
   if (g.state === 'pause') {
     if (g.controls) { g.controls = false; return; }
     const i = pauseRowAt(y);
@@ -1990,6 +2107,15 @@ loadAssets().then(() => {
     else if (st === 'pause') g.state = 'pause';
     else if (st === 'bag') g.invOpen = true;
     else if (st === 'settings') { g.state = 'menu'; g.settingsOpen = true; }
+    else if (st === 'craft') {
+      // Demo bag so the panel has rows to show (the APOC_UI=craft twin).
+      g.inv.slots[0] = { type: ItemType.Bat, count: 1, durability: 100 };
+      g.inv.slots[5] = { type: ItemType.Cloth, count: 6, durability: 0 };
+      g.inv.slots[6] = { type: ItemType.Alcohol, count: 3, durability: 0 };
+      g.inv.slots[7] = { type: ItemType.Plank, count: 3, durability: 0 };
+      g.inv.slots[8] = { type: ItemType.Herb, count: 4, durability: 0 };
+      openCraft();
+    }
     else if (st === 'chest') {
       const c = g.chests.find((k) => k.slots.some((s) => s.count > 0));
       if (c) {

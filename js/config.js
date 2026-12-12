@@ -232,6 +232,24 @@ export const FX_SPARK_DRAG = 7.5;
 export const FX_SPARKS_HIT = 6;
 export const FX_SPARKS_KILL = 11;
 
+// ── Crafting panel geometry (1:1 port of C++ config.hpp CL_*) ──
+// Drawn AND hit-tested from this ONE set of numbers (drawCraftPanel +
+// craftRowAt), so the picture and the mouse cannot drift — the same contract
+// the C++ panel holds with ui.hpp. Opens from a LIVE run: state flips to
+// pause behind it, exactly like the chest panel.
+export const CL_W = 560;                        // panel width  (120..680)
+export const CL_H = 420;                        // panel height (230..650)
+export const CL_X = 120;
+export const CL_Y = 230;
+export const CL_ROW_Y0 = 310;                   // first recipe row, top (title block above)
+export const CL_ROW_H = 52;                     // row pitch (46 box + 6 gap)
+export const CL_ROW_BOX = 46;                   // row box height
+export const CL_ROW_X = 140;                    // rows inset 20 px from the panel edge
+export const CL_ROW_W = 520;
+export const CL_ROWS = 6;                       // visible rows (MORE crafts ⇒ a hint line, never a scrollbar)
+export const CL_HINT_Y = 610;                   // footer hint line (inside the panel)
+export const CRAFT_TOAST_SEC = 1.6;             // 已制作 / Crafted toast lifetime
+
 // ── Shared enums (numeric order matches C++) ──
 // Dir: Down→"forward", Up→"backward", Left→"left", Right→"right".
 export const Dir = { Down: 0, Up: 1, Left: 2, Right: 3, Count: 4 };

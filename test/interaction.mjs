@@ -223,6 +223,116 @@ check('Esc pauses', await evalJs('__apoc.g.state') === 'pause');
 await press('Escape', 'Escape');
 check('Esc resumes', await evalJs('__apoc.g.state') === 'game');
 
+console.log('— crafting panel (C) —');
+const { recipeVisibleCount, craftHintText, panelRowFirst, craftOverflow,
+  craftOverflowText, IT } = await import(
+    new URL('../js/items.js', import.meta.url).pathname);
+
+// The window rule is pinned numerically (C++ pins the same numbers in its
+// content self-test): draw, hover, click and the footer hint all read it.
+check('window rule: one page stays at 0', panelRowFirst(3, 6) === 0);
+check('window rule: past a page the cursor anchors the window',
+  panelRowFirst(9, 10) === 4, String(panelRowFirst(9, 10)));
+check('window rule: a stale cursor lands on the last page',
+  panelRowFirst(99, 10) === 4, String(panelRowFirst(99, 10)));
+const ov = craftOverflow(4, 10);
+check('overflow counts exactly what the window hides',
+  ov.above === 4 && ov.below === 0, JSON.stringify(ov));
+check('overflow marker is bilingual',
+  craftOverflowText(true, ov) === '↑ 上面 4 条'
+    && craftOverflowText(false, ov) === '↑ 4 more above');
+check('empty-panel hint promises no key it lacks',
+  craftHintText(true, true, false).includes('没有可制作的配方'));
+
+// Empty bag: the panel opens and admits it has nothing to offer; the run
+// behind it is frozen (state → pause, the chest-panel contract).
+await press('KeyC', 'c');
+await sleep(150);
+check('C opens the crafting panel',
+  (await evalJs('__apoc.g.craftOpen')) === true
+    && (await evalJs('__apoc.g.state')) === 'pause');
+check('nothing is craftable with an empty bag',
+  recipeVisibleCount(await evalJs('__apoc.g.inv')) === 0);
+const frozenX = await evalJs('__apoc.g.player.x + 0');
+await holdMs('KeyD', 'd', 300);
+check('the world is frozen behind the panel',
+  (await evalJs('__apoc.g.player.x')) === frozenX, `x=${frozenX}`);
+await press('Escape', 'Escape');
+check('Esc closes the panel back to the field',
+  (await evalJs('__apoc.g.craftOpen')) === false
+    && (await evalJs('__apoc.g.state')) === 'game');
+
+// Stock the first recipe (Bandage: Cloth×2 + Alcohol×1) with the bag
+// otherwise holding one weapon — the cursor must land on the fresh output.
+await evalJs(`(() => { const g = __apoc.g;
+  for (const s of g.inv.slots) { s.type = 0; s.count = 0; s.durability = 0; }
+  g.inv.slots[0] = { type: ${IT.Bat}, count: 1, durability: 100 };
+  g.inv.slots[5] = { type: ${IT.Cloth}, count: 4, durability: 0 };
+  g.inv.slots[6] = { type: ${IT.Alcohol}, count: 2, durability: 0 };
+  g.inv.selected = 0;
+  g.toast.text = ''; g.toast.timer = 0;
+  return 1; })()`);
+check('stocked inputs make the recipe visible',
+  recipeVisibleCount(await evalJs('__apoc.g.inv')) >= 1);
+await press('KeyC', 'c');
+await sleep(150);
+await clickAt(150, 330); // first list row (CL_ROW_X+10, CL_ROW_Y0+20)
+await sleep(200);
+const crafted = await evalJs(`(() => { const g = __apoc.g;
+  const sum = (t) => g.inv.slots.reduce((n, s) => n + (s.type === t ? s.count : 0), 0);
+  return { open: g.craftOpen, out: sum(${IT.Bandage}),
+    cloth: sum(${IT.Cloth}), alc: sum(${IT.Alcohol}),
+    sel: g.inv.selected, toast: g.toast.text }; })()`);
+check('click crafts the first visible row',
+  crafted.open && crafted.out === 1, JSON.stringify(crafted));
+check('crafting spends exactly the inputs',
+  crafted.cloth === 2 && crafted.alc === 1, JSON.stringify(crafted));
+check('crafted toast names the output', crafted.toast.includes('已制作'),
+  crafted.toast);
+check('the cursor lands on the fresh output', crafted.sel === 1,
+  `sel=${crafted.sel}`);
+check('the panel stays open for the next craft', crafted.open === true);
+
+// A FULL bag refuses with its own line — and never half-crafts.
+await evalJs(`(() => { const g = __apoc.g;
+  for (const s of g.inv.slots) { s.type = 0; s.count = 0; s.durability = 0; }
+  g.inv.slots[0] = { type: ${IT.Cloth}, count: 4, durability: 0 };
+  g.inv.slots[1] = { type: ${IT.Alcohol}, count: 2, durability: 0 };
+  for (let i = 2; i < 36; i++)
+    g.inv.slots[i] = { type: ${IT.Bat}, count: 1, durability: 100 };
+  g.toast.text = ''; g.toast.timer = 0;
+  return 1; })()`);
+await sleep(100);
+await clickAt(150, 330);
+await sleep(200);
+const refused = await evalJs(`(() => { const g = __apoc.g;
+  const sum = (t) => g.inv.slots.reduce((n, s) => n + (s.type === t ? s.count : 0), 0);
+  return { out: sum(${IT.Bandage}), cloth: sum(${IT.Cloth}),
+    alc: sum(${IT.Alcohol}), toast: g.toast.text }; })()`);
+check('a full bag refuses with its own line', refused.toast === '背包已满',
+  refused.toast);
+check('a full bag never half-crafts',
+  refused.out === 0 && refused.cloth === 4 && refused.alc === 2,
+  JSON.stringify(refused));
+
+// Drain the bag: the panel re-filters to nothing and still opens (C++'s
+// "panel reopens even when empty" contract).
+await evalJs(`(() => { const g = __apoc.g;
+  for (const s of g.inv.slots) { s.type = 0; s.count = 0; s.durability = 0; }
+  return 1; })()`);
+await sleep(100);
+await press('Escape', 'Escape');
+await press('KeyC', 'c');
+await sleep(150);
+check('an empty panel still opens (and says why)',
+  (await evalJs('__apoc.g.craftOpen')) === true
+    && recipeVisibleCount(await evalJs('__apoc.g.inv')) === 0);
+await press('Escape', 'Escape');
+// Hand the bag back exactly as the later sections found it.
+await evalJs(`(() => { const g = __apoc.g;
+  for (const s of g.inv.slots) { s.type = 0; s.count = 0; s.durability = 0; }
+  g.inv.selected = 0; g.toast.text = ''; g.toast.timer = 0; return 1; })()`);
+
 console.log('— sleep at night in safe zone —');
 await evalJs(`(() => { const g = __apoc.g;
   g.player.x = 10000; g.player.y = 10000;   // spawn room: Safe district

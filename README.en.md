@@ -25,14 +25,18 @@ This is a playable vertical slice of the full game:
 - full backpack: 36 slots with icons, stack counts and durability bars, a
   hover tooltip (name, category, effect) and click-to-use / click-to-equip
 - chests: one-key take-all, or a click-to-transfer panel (settings → 开箱方式)
+- crafting: press **C** for the crafting panel — 14 recipes, only the ones
+  whose materials are in the bag; click a row to craft it (the fresh output
+  becomes selected), `Esc` closes; "materials short" and "inventory full"
+  each get their own line
 - settings screen (main menu and pause): master / sfx / ambience volume,
   language, screen shake, walk-over auto-pickup and chest looting mode,
   persisted in `localStorage`
 - Web Audio sfx + ambience beds, HiDPI-crisp canvas (backing store tracks
   the displayed size × device pixel ratio)
 
-Not in the slice (ported later): crafting stations, shops, trading, map,
-saves, NPC story panels.
+Not in the slice (ported later): shops, trading, map, saves, NPC story
+panels.
 
 ## Controls
 
@@ -42,6 +46,7 @@ saves, NPC story panels.
 | Ctrl | sprint (needs hunger) |
 | Space | swing |
 | E | pick up / open chest / enter-exit building / place / throw / use |
+| C | craft — the panel lists only recipes you can afford; click to craft, `Esc` closes |
 | R | sleep till dawn (Safe zone, or a bed indoors) |
 | B | backpack — click a hotbar slot to select, click a bag item to use/equip |
 | 1–9 | select hotbar slot |
@@ -61,9 +66,10 @@ python3 -m http.server 8000
 
 `test/interaction.mjs` drives a real headless Chromium over the DevTools
 protocol — menu → intro → movement → combat → pickups → chests → building
-enter/exit → bag/pause → sleep → the whole E verb chain → the settings
-screen → click-to-use backpack → chest transfer panel — and fails on any
-console error. It needs a static server on `:8777` and `chromium` on `PATH`:
+enter/exit → bag/pause → the crafting panel → sleep → the whole E verb chain
+→ the settings screen → click-to-use backpack → chest transfer panel — and
+fails on any console error. It needs a static server on `:8777` and
+`chromium` on `PATH`:
 
 ```sh
 python3 -m http.server 8777 &
@@ -72,7 +78,7 @@ node test/interaction.mjs
 
 Validation URL hooks (used for screenshots, harmless otherwise):
 `?autostart=1` skips the menu, `&tod=0.95` pins the clock,
-`&state=dead|won|pause|bag|settings|chest` frames an overlay, `&enter=1`,
+`&state=dead|won|pause|bag|settings|chest|craft` frames an overlay, `&enter=1`,
 `&swing=1`, `&horde=1`, `&debug=1`.
 
 ## Layout
